@@ -49,9 +49,9 @@ add_library(ngbcore STATIC ${NGB_CORE_SOURCES})
 target_link_libraries(ngbcore PUBLIC Threads::Threads)
 
 # Vendored upstream numerical code (SciPy's xsf). It has to be compiled the way
-# the reference wheels compile it: clang's default contraction on arm64, where
-# the wheels fuse multiply-adds, and no contraction on x86-64, whose wheels
-# target the baseline instruction set without FMA.
+# the SciPy wheels compile it: with multiply-adds contracted on arm64 (checked
+# against the macOS and the Linux aarch64 wheels), and without on x86-64, whose
+# wheels target the baseline instruction set, which has no FMA.
 add_library(ngbspecial OBJECT src/numerics/special.cc)
 target_include_directories(ngbspecial PRIVATE src third_party/xsf/include)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64|ARM64")

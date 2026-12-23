@@ -30,8 +30,8 @@ machine does not have falls back to the CPU with a warning.
 ## What "bit for bit" covers
 
 Verified by `tests/parity` (576 tests) against the reference at commit `bfd2e22`
-with NumPy 2.5.5, SciPy 1.18.1 and scikit-learn 1.10.0, on macOS arm64 and on
-Linux x86-64 (two machines):
+with NumPy 2.5.5, SciPy 1.18.1 and scikit-learn 1.10.0, on macOS arm64, on
+Linux x86-64 (two machines) and on Linux aarch64 (in a container):
 
 - every built-in distribution with a closed-form metric, for `LogScore` and,
   where the reference has it, `CRPScore`: Normal, NormalFixedVar,
@@ -130,7 +130,7 @@ scikit-learn < 1.3) fail in the reference itself and fail here in the same way.
 - `tree_method="exact"` exists on the CPU only, and its bit-for-bit promise is
   tied to the NumPy / SciPy / scikit-learn versions above; other versions are
   expected to work but are not verified. Machines with AVX-512 and Windows have
-  not been tested.
+  not been tested (no such machine was available).
 - `tree_method="hist"` needs `max_depth` between 1 and 12 and uses at most 255
   bins per feature.
 - Distributed fits run natively only: built-in distributions with a native

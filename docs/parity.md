@@ -8,7 +8,7 @@ the numerical libraries underneath. `tree_method="exact"` matches each of them.
 |---|---|---|
 | Row / column subsamples, tree seeds | NumPy's legacy `RandomState` | `src/rng/mt19937.*`: MT19937, masked rejection for bounded integers, the legacy shuffle. The estimator's `RandomState` is handed to the core and written back, so `partial_fit` continues the same stream. |
 | Trees | `sklearn.tree.DecisionTreeRegressor` | `src/tree/exact/`: a port of scikit-learn 1.10.0's builder, splitter, partitioner, criterion and its (unstable) introsort, with the same xorshift feature order. Features are visited in scikit-learn's random order and the first of two equal splits wins, as there. |
-| Fused multiply-adds | Whatever the wheel's compiler emitted | Our code is compiled with `-ffp-contract=off`; `ngb::madd` fuses at exactly the places the arm64 scikit-learn wheel does (found by disassembly) and nowhere on x86-64. |
+| Fused multiply-adds | Whatever the wheel's compiler emitted | Our code is compiled with `-ffp-contract=off`; `ngb::madd` fuses at exactly the places the macOS arm64 scikit-learn wheel does (found by disassembly) and nowhere on Linux, whose scikit-learn wheels (x86-64 and aarch64) do not fuse. SciPy's special functions are a separate case: its arm64 builds fuse on both systems, so the vendored copy is compiled to match. |
 | Sums and means | NumPy's pairwise summation | `src/numerics/reduce.h`, a port. |
 | `exp`, `log`, `pow`, ... | the platform libm (checked: NumPy equals libm for these on both platforms; `tanh` does not and is not used) | libm. |
 | Special functions | SciPy's `xsf` | `third_party/xsf`, the same source, compiled with the contraction setting of the SciPy wheel. |
@@ -71,5 +71,9 @@ mode leaves it to the Python class.
   single precision, while the callback path here converts them to float64
   first. Such fits agree to float32 rounding, not bit for bit.
 - Machines with AVX-512: NumPy uses its own vector `exp` and `log` there, which
-  the kernels do not reproduce. Not tested.
+  the kernels do not reproduce. Not tested: none was available.
 - Windows: not built or tested.
+
+Verified platforms: macOS arm64 (Apple M5), Linux x86-64 (two machines, AVX2)
+and Linux aarch64 (glibc, in a container on the same Apple machine). On each the
+whole of `tests/parity` passes.
