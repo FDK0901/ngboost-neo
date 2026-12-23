@@ -40,6 +40,24 @@ def trees_of(m):
     return [tree_state(est)[1] for row in m.base_models for est in row]
 
 
+def assert_equals_single(model, single, X):
+    """The single-process CPU model: exactly when the workers scored on the CPU,
+    and with the same trees and values equal to rounding when they scored on
+    their GPU (the device's exp / log)."""
+    assert model.scalings == single.scalings
+    if not model.fit_report_["on_device"]:
+        assert trees_of(model) == trees_of(single)
+        np.testing.assert_array_equal(model.pred_param(X), single.pred_param(X))
+        return False
+    for ra, rb in zip(model.base_models, single.base_models):
+        for ta, tb in zip(ra, rb):
+            na, nb = ta.tree_.__getstate__()["nodes"], tb.tree_.__getstate__()["nodes"]
+            for field in ("left_child", "right_child", "feature", "threshold", "n_node_samples"):
+                assert (na[field] == nb[field]).all(), field
+    np.testing.assert_allclose(model.pred_param(X), single.pred_param(X), rtol=1e-7, atol=1e-9)
+    return True
+
+
 def test_dask_regressor_equals_single_process_hist(client, device):
     X, y = data()
     w = np.random.RandomState(1).rand(len(y)) + 0.1
@@ -55,14 +73,17 @@ def test_dask_regressor_equals_single_process_hist(client, device):
 
     seed = int(check_random_state(5).randint(np.iinfo(np.int32).max))
     single = ngboost_neo.NGBRegressor(**dict(kw, random_state=seed, tree_method="hist", device="cpu")).fit(X, y, sample_weight=w)
-    assert trees_of(model) == trees_of(single)
-    assert model.scalings == single.scalings
-    np.testing.assert_array_equal(model.pred_param(X), single.pred_param(X))
+    close = assert_equals_single(model, single, X)
+    assert model.fit_report_["device"].startswith(device.split(":")[0])
 
     pred = model.predict(dX)
     assert isinstance(pred, da.Array)
-    np.testing.assert_array_equal(pred.compute(), single.predict(X))
-    np.testing.assert_array_equal(model.predict(X), single.predict(X))
+    if close:
+        np.testing.assert_allclose(pred.compute(), single.predict(X), rtol=1e-7, atol=1e-9)
+        np.testing.assert_allclose(model.predict(X), single.predict(X), rtol=1e-7, atol=1e-9)
+    else:
+        np.testing.assert_array_equal(pred.compute(), single.predict(X))
+        np.testing.assert_array_equal(model.predict(X), single.predict(X))
 
 
 def test_dask_classifier_and_validation(client, device):
@@ -116,8 +137,7 @@ def test_dask_survival_equals_single_process_hist(client, device):
     seed = int(check_random_state(11).randint(np.iinfo(np.int32).max))
     single = ngboost_neo.NGBSurvival(**dict(kw, random_state=seed, tree_method="hist", device="cpu")).fit(
         X, T, E, X_val=Xv, T_val=Tv, E_val=Ev)
-    assert trees_of(model) == trees_of(single)
-    assert model.scalings == single.scalings
-    np.testing.assert_array_equal(model.pred_param(X), single.pred_param(X))
-    np.testing.assert_allclose(model.evals_result["val"]["LOGSCORE"], single.evals_result["val"]["LOGSCORE"], rtol=1e-10)
-    assert abs(model.score(Xv, Tv, Ev) - single.score(Xv, Tv, Ev)) < 1e-12
+    close = assert_equals_single(model, single, X)
+    np.testing.assert_allclose(model.evals_result["val"]["LOGSCORE"], single.evals_result["val"]["LOGSCORE"],
+                               rtol=1e-8 if close else 1e-10)
+    assert abs(model.score(Xv, Tv, Ev) - single.score(Xv, Tv, Ev)) < (1e-8 if close else 1e-12)

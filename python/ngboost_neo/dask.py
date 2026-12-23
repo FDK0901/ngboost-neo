@@ -130,6 +130,8 @@ def _train_on_worker(template, verbose, collective, classes, x_parts, y_parts, w
     if collective["rank"] != 0:
         return None
     est.__dict__.pop("_collective", None)
+    # how the fit ran on this worker (device, whether scores stayed on it, timings)
+    est.fit_report_ = dict(est._state().report)
     return est
 
 
@@ -311,6 +313,8 @@ def train(estimator, X, y, *, sample_weight=None, X_val=None, y_val=None, event=
         estimator._le.classes_ = classes
         estimator.classes_ = classes
     estimator.n_workers_ = len(workers)
+    # the first worker's account of the fit: device, on_device, timings, ...
+    estimator.fit_report_ = getattr(fitted, "fit_report_", None)
     return estimator
 
 

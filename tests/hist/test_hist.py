@@ -326,20 +326,6 @@ def test_everything_on_the_device(device, variant):
     assert model_bytes(run(device), X) == model_bytes(dev, X)
 
 
-def test_other_configurations_keep_scores_on_the_host(device):
-    if device == "cpu":
-        pytest.skip("needs a GPU device")
-    _require(device)
-    rng = np.random.RandomState(1)
-    X = rng.randn(3000, 5)
-    y = np.exp(X[:, 0] / 3 + 0.2 * rng.randn(3000))
-    for kw in (dict(Dist=ND.LogNormal), dict(Score=NS.CRPScore), dict(minibatch_frac=0.5)):
-        m = ngboost_neo.NGBRegressor(n_estimators=5, verbose=False, random_state=0, tree_method="hist",
-                                     device=device, **kw).fit(X, y)
-        assert m._state().report["on_device"] is False
-        assert m._state().report["device"].startswith(device.split(":")[0])
-
-
 # ---------------------------------------------------------------------------
 # MultivariateNormal: a native kernel that agrees with the Python class to
 # rounding, used in hist mode (the exact mode keeps the Python class).

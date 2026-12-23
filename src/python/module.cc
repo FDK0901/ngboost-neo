@@ -21,6 +21,7 @@
 #include "data/features.h"
 #include "dist/kernel.h"
 #include "numerics/lapack.h"
+#include "numerics/npmath.h"
 #include "numerics/reduce.h"
 #include "numerics/special.h"
 #include "rng/mt19937.h"
@@ -304,6 +305,16 @@ nb::list IterationLearners(const ngb::IterationRecord& it) {
   return out;
 }
 
+}  // namespace
+
+namespace {
+int NpmathIndex(const std::string& fn) {
+  if (fn == "exp") return ngb::npmath::kExp;
+  if (fn == "log") return ngb::npmath::kLog;
+  if (fn == "log1p") return ngb::npmath::kLog1p;
+  if (fn == "power") return ngb::npmath::kPow;
+  throw nb::value_error("unknown function");
+}
 }  // namespace
 
 NB_MODULE(_core, m) {
@@ -650,13 +661,16 @@ NB_MODULE(_core, m) {
         size_t first = pm.model.iterations.size();
         ngb::FitOutput out;
         bool on_device = false;
+        intp host_gradient_steps = 0;
         // Everything per-row can stay on the device when the device has a
-        // trainer for this distribution, every tree is a histogram tree, all
-        // rows take part in every iteration and nothing calls back into Python.
+        // trainer for this distribution, every tree is a histogram tree and
+        // nothing calls back into Python.
         const bool device_candidate =
-            hist_context && c.comm == nullptr && c.minibatch_frac == 1.0 && mkind == "native" &&
-            !ks.censored && static_cast<intp>(hist_specs.size()) == k && train_monitor.is_none() &&
-            val_monitor.is_none() && train_targets.y.has_value() && train.n > 0;
+            hist_context && mkind == "native" && static_cast<intp>(hist_specs.size()) == k &&
+            train_monitor.is_none() && val_monitor.is_none() && train.n > 0 &&
+            (c.minibatch_frac == 1.0 ||
+             (static_cast<intp>(c.minibatch_frac * static_cast<double>(train.n)) >= 1 &&
+              static_cast<intp>(c.minibatch_frac * static_cast<double>(train.n)) <= train.n));
         {
           nb::gil_scoped_release release;
           std::unique_ptr<ngb::DeviceTrainer> trainer;
@@ -664,13 +678,36 @@ NB_MODULE(_core, m) {
             ngb::PoolScope pool(c.n_threads);
             std::vector<double> start(static_cast<size_t>(train.n * k));
             ngb::PredParam(pm.model, c.learning_rate, train_ref, 0, c.n_threads, start.data());
-            trainer = hist_context->device->NewTrainer(ks.dist, ks.score, train.n, train_targets.y->data(), w,
-                                                       start.data());
+            const ngb::TargetStore store = train_targets.Store();
+            ngb::Targets targets;
+            targets.y = store.y;
+            targets.label = store.label;
+            targets.event = store.event;
+            targets.y_dim = store.y_dim;
+            ngb::Manifold* mf = manifold.get();
+            ngb::HostGradient host_gradient = [mf, &train_ref](const intp* rows, intp n_rows, const double* params,
+                                                               bool natural, double* grads) {
+              ngb::RowSet set;
+              set.idx = rows;
+              set.n = n_rows;
+              mf->Grad(train_ref, set, params, natural, grads);
+            };
+            trainer = hist_context->device->NewTrainer(ks, train.n, targets, w, start.data(),
+                                                       std::move(host_gradient));
+          }
+          if (c.comm != nullptr) {
+            // The two loops exchange different messages, so the workers of a
+            // group use the device loop only if every one of them can.
+            double cannot = trainer ? 0.0 : 1.0;
+            c.comm->MaxF64(&cannot, 1);
+            if (cannot != 0.0) trainer.reset();
           }
           if (trainer) {
             on_device = true;
             out = ngb::FitLoopOnDevice(&pm.model, c, hist_context.get(), trainer.get(), hist_specs, train_ref, w,
-                                       manifold.get(), val != nullptr ? &val_ref : nullptr, vw, &rng, hooks);
+                                       manifold.get(), val != nullptr ? &val_ref : nullptr, vw, &rng, hooks,
+                                       row_rng.get());
+            host_gradient_steps = trainer->host_gradient_steps();
           } else {
             out = ngb::FitLoop(&pm.model, c, manifold.get(), learners, train_ref, w,
                                val != nullptr ? &val_ref : nullptr, vw, &rng, hooks, row_rng.get());
@@ -687,6 +724,7 @@ NB_MODULE(_core, m) {
         r["best_val_loss_itr"] = out.best_val_loss_itr;
         r["first_new_iteration"] = first;
         r["on_device"] = on_device;
+        r["host_gradient_steps"] = host_gradient_steps;
         nb::dict timing;
         timing["setup"] = out.t_setup;
         timing["loss"] = out.t_loss;
@@ -781,6 +819,63 @@ NB_MODULE(_core, m) {
           return ngb::lapack::BindLibrary(path.c_str(), gesv.c_str(), gesdd.c_str(), gemm.c_str(),
                                           gemv.c_str(), dot.c_str(), ilp64);
         });
+  // ---- NumPy's own elementwise loops (numerics/npmath.h) ----------------------
+  // `info` is the capsule numpy.ufunc._get_strided_loop filled in, or None to go
+  // back to the C library. The capsule is kept alive for the life of the process.
+  m.def("bind_numpy_loop", [](const std::string& fn, nb::object info, bool plain_nan) {
+    const int which = NpmathIndex(fn);
+    if (info.is_none()) {
+      // the C library; plain_nan: with NumPy's NaN for invalid arguments
+      ngb::npmath::Bind(static_cast<ngb::npmath::Fn>(which), ngb::npmath::Loop(), plain_nan);
+      return true;
+    }
+    struct CallInfo {  // numpy_1.24_ufunc_call_info
+      void* strided_loop;
+      void* context;
+      void* auxdata;
+      unsigned char requires_pyapi;
+      unsigned char no_floatingpoint_errors;
+    };
+    auto* ci = static_cast<CallInfo*>(PyCapsule_GetPointer(info.ptr(), "numpy_1.24_ufunc_call_info"));
+    if (ci == nullptr) {
+      PyErr_Clear();
+      return false;
+    }
+    if (ci->strided_loop == nullptr || ci->requires_pyapi) return false;
+    ngb::npmath::Loop loop;
+    loop.fn = reinterpret_cast<decltype(loop.fn)>(ci->strided_loop);
+    loop.context = ci->context;
+    loop.auxdata = ci->auxdata;
+    info.inc_ref();  // NumPy ties the loop's data to the capsule
+    ngb::npmath::Bind(static_cast<ngb::npmath::Fn>(which), loop);
+    return true;
+  }, nb::arg("fn"), nb::arg("info").none(), nb::arg("plain_nan") = false);
+  m.def("numpy_loop_bound", [](const std::string& fn) {
+    return ngb::npmath::Bound(static_cast<ngb::npmath::Fn>(NpmathIndex(fn)));
+  });
+  // What the kernels compute for NumPy's exp / log / log1p / power.
+  m.def("npmath_apply", [](const std::string& fn, F64Vector a, std::optional<F64Vector> b) {
+    size_t n = a.shape(0);
+    std::vector<double> out(n);
+    const double* x = a.data();
+    const int which = NpmathIndex(fn);
+    if (which == ngb::npmath::kPow && (!b.has_value() || b->shape(0) != n))
+      throw nb::value_error("power needs two arrays of one length");
+    const double* y = b.has_value() ? b->data() : nullptr;
+    {
+      nb::gil_scoped_release release;
+      for (size_t i = 0; i < n; i++) {
+        switch (which) {
+          case ngb::npmath::kExp: out[i] = ngb::npmath::Exp(x[i]); break;
+          case ngb::npmath::kLog: out[i] = ngb::npmath::Log(x[i]); break;
+          case ngb::npmath::kLog1p: out[i] = ngb::npmath::Log1p(x[i]); break;
+          default: out[i] = ngb::npmath::Pow(x[i], y[i]); break;
+        }
+      }
+    }
+    return nb::bytes(reinterpret_cast<const char*>(out.data()), n * sizeof(double));
+  }, nb::arg("fn"), nb::arg("a"), nb::arg("b") = nb::none());
+
   m.def("libm_apply", [](const std::string& fn, F64Vector a) {
     size_t n = a.shape(0);
     std::vector<double> out(n);
@@ -790,6 +885,7 @@ NB_MODULE(_core, m) {
       else if (fn == "log") out[i] = std::log(x[i]);
       else if (fn == "sqrt") out[i] = std::sqrt(x[i]);
       else if (fn == "log1p") out[i] = std::log1p(x[i]);
+      else if (fn == "pow") out[i] = std::pow(x[i], 2.5);
       else throw nb::value_error("unknown function");
     }
     return nb::bytes(reinterpret_cast<const char*>(out.data()), n * sizeof(double));

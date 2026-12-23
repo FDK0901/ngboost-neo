@@ -6,7 +6,9 @@
 # build outputs
 build*/
 _skbuild/
-dist/
+# (anchored: src/dist/ holds the distribution kernels and is source)
+/dist/
+/python/ngboost_compat/dist/
 *.egg-info/
 *.so
 *.dylib

@@ -81,7 +81,7 @@ class HistBuilder {
 
   // Targets on the device: `session` does all per-row work.
   HistBuilder(const BinnedMatrix& binned, HistSession* session, intp n_rows, const intp* cols, intp n_cols,
-              const HistTreeParams& params, int n_threads)
+              const HistTreeParams& params, int n_threads, Communicator* comm)
       : binned_(binned),
         device_(nullptr),
         n_(n_rows),
@@ -91,7 +91,7 @@ class HistBuilder {
         w_(nullptr),
         params_(params),
         n_threads_(std::max(1, n_threads)),
-        comm_(nullptr),
+        comm_(comm),
         weighted_(session->device_weighted()),
         external_(session) {}
 
@@ -133,6 +133,7 @@ class HistBuilder {
     node.weighted_n_node_samples = wt;
     tree->nodes.push_back(node);
     tree->value.push_back(wt > 0.0 ? G(s) / wt : 0.0);
+    tree->hist_bin.push_back(-1);
     return tree->node_count() - 1;
   }
 
@@ -225,11 +226,29 @@ Tree HistBuilder::Build(const intp* rows, std::vector<std::int32_t>* leaf_of) {
     // ---- the device quantises its own targets and reports the totals ----
     double max_wg = 0.0, max_w = 0.0, max_2 = 0.0;
     session->MaxAbs(&max_wg, &max_w, &max_2);
-    const int eg = QuantExponent(max_wg, n_), ew = QuantExponent(max_w, n_), e2 = QuantExponent(max_2, n_);
+    // One scale for all workers: the largest magnitudes and the row count overall.
+    std::int64_t n_all = n_;
+    if (comm_ != nullptr) {
+      double mx[3] = {max_wg, max_w, max_2};
+      comm_->MaxF64(mx, 3);
+      max_wg = mx[0];
+      max_w = mx[1];
+      max_2 = mx[2];
+      comm_->SumI64(&n_all, 1);
+    }
+    const int eg = QuantExponent(max_wg, n_all), ew = QuantExponent(max_w, n_all), e2 = QuantExponent(max_2, n_all);
     inv_scale_g_ = std::ldexp(1.0, -eg);
     inv_scale_w_ = std::ldexp(1.0, -ew);
     inv_scale_2_ = std::ldexp(1.0, -e2);
     HistSession::Totals t = session->Quantise(eg, ew, e2);
+    if (comm_ != nullptr) {
+      std::int64_t r[4] = {t.qg, t.qw, t.cnt, t.q2};
+      comm_->SumI64(r, 4);
+      t.qg = r[0];
+      t.qw = r[1];
+      t.cnt = r[2];
+      t.q2 = r[3];
+    }
     root.qg = t.qg;
     root.qw = t.qw;
     root.cnt = t.cnt;
@@ -443,6 +462,7 @@ Tree HistBuilder::Build(const intp* rows, std::vector<std::int32_t>* leaf_of) {
       std::vector<std::int64_t> q2(static_cast<size_t>(n_next), 0);
       session->ApplySplitsSumSquares(splits.data(), static_cast<intp>(splits.size()),
                                      static_cast<std::int32_t>(first_child_id), n_next, q2.data());
+      if (comm_ != nullptr) comm_->SumI64(q2.data(), q2.size());
       for (intp cidx = 0; cidx < n_next; cidx++)
         next[static_cast<size_t>(cidx)].s.sum_g2 = static_cast<double>(q2[static_cast<size_t>(cidx)]) * inv_scale_2_;
     } else {
@@ -493,6 +513,7 @@ Tree HistBuilder::Build(const intp* rows, std::vector<std::int32_t>* leaf_of) {
       tn.threshold = nd.threshold;
       tn.missing_go_to_left = nd.missing_left ? 1 : 0;
       tn.split_kind = kSplitNumeric;
+      tree.hist_bin[static_cast<size_t>(nd.tree_id)] = static_cast<std::int32_t>(nd.bin);
     }
     max_depth_seen = depth + 1;
 
@@ -607,8 +628,8 @@ Tree BuildHistTree(const BinnedMatrix& binned, HistDevice* device, const intp* r
 }
 
 Tree BuildHistTreeOnDevice(const BinnedMatrix& binned, HistSession* session, intp n_rows, const intp* cols,
-                           intp n_cols, const HistTreeParams& params, int n_threads) {
-  HistBuilder builder(binned, session, n_rows, cols, n_cols, params, n_threads);
+                           intp n_cols, const HistTreeParams& params, int n_threads, Communicator* comm) {
+  HistBuilder builder(binned, session, n_rows, cols, n_cols, params, n_threads, comm);
   return builder.Build(nullptr, nullptr);
 }
 

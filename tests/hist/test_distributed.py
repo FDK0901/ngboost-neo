@@ -1,7 +1,10 @@
 """Distributed fits: several workers, each holding a share of the rows, joined
 by the collective layer. Workers on any device must build the model a single
-CPU process builds with tree_method="hist". Here the workers are threads of this process talking
-to a local hub over TCP, exactly as worker processes would."""
+CPU process builds with tree_method="hist": the very same one when the workers
+score on the CPU, and the same trees with parameters equal to rounding when
+they score on their GPU (the device's exp / log). Here the workers are threads
+of this process talking to a local hub over TCP, exactly as worker processes
+would."""
 import threading
 import warnings
 
@@ -69,6 +72,25 @@ def trees_of(m):
     return [tree_state(est)[:2] for row in m.base_models for est in row]
 
 
+def on_device(m):
+    return bool(m._state().report["on_device"])
+
+
+def assert_matches_single(d, single, X, rtol=1e-7):
+    """Exactly the single-process model, or (workers scoring on a GPU) the same
+    trees and step sizes with values equal to the device's rounding."""
+    if not on_device(d):
+        np.testing.assert_array_equal(d.pred_param(X), single.pred_param(X))
+        return
+    assert d.scalings == single.scalings
+    for ra, rb in zip(d.base_models, single.base_models):
+        for ta, tb in zip(ra, rb):
+            na, nb = ta.tree_.__getstate__()["nodes"], tb.tree_.__getstate__()["nodes"]
+            for field in ("left_child", "right_child", "feature", "threshold", "n_node_samples", "missing_go_to_left"):
+                assert (na[field] == nb[field]).all(), field
+    np.testing.assert_allclose(d.pred_param(X), single.pred_param(X), rtol=rtol, atol=1e-9)
+
+
 def make_data(n=6000, p=8, seed=0, missing=True):
     rng = np.random.RandomState(seed)
     X = rng.randn(n, p)
@@ -98,16 +120,22 @@ def test_distributed_equals_single_process(device, n_workers, weighted):
     # same step sizes, and so the same predictions
     d = models[0]
     assert len(d.base_models) == len(single.base_models)
+    exact = not on_device(d)
     for (dn, dv), (sn, sv) in zip(trees_of(d), trees_of(single)):
-        assert dv == sv, "leaf values differ"
+        if exact:
+            assert dv == sv, "leaf values differ"
+        else:
+            np.testing.assert_allclose(np.frombuffer(dv), np.frombuffer(sv), rtol=1e-8, atol=1e-11)
         a = np.frombuffer(dn, dtype=single.base_models[0][0].tree_.__getstate__()["nodes"].dtype)
         b = np.frombuffer(sn, dtype=a.dtype)
         for field in ("left_child", "right_child", "feature", "threshold", "n_node_samples", "missing_go_to_left"):
             assert (a[field] == b[field]).all(), field
-        np.testing.assert_allclose(a["impurity"], b["impurity"], rtol=1e-9, atol=1e-12)
+        np.testing.assert_allclose(a["impurity"], b["impurity"], rtol=1e-8, atol=1e-11)
     assert d.scalings == single.scalings
-    np.testing.assert_array_equal(d.pred_param(X), single.pred_param(X))
+    assert_matches_single(d, single, X)
     np.testing.assert_allclose(d.evals_result["train"]["LOGSCORE"], single.evals_result["train"]["LOGSCORE"], rtol=1e-10)
+    if device.split(":")[0] in ("cuda", "rocm", "gpu"):
+        assert on_device(d), "GPU workers keep their scores on the device"
 
 
 def test_distributed_validation_early_stopping_and_row_subsampling(device):
@@ -138,14 +166,16 @@ def test_distributed_classification_and_survival(device):
     single = ngboost_neo.NGBClassifier(Dist=ND.k_categorical(3), **dict(kw, device="cpu")).fit(X, labels)
     models = fit_distributed(lambda: ngboost_neo.NGBClassifier(Dist=ND.k_categorical(3), **kw),
                              split(X, labels, None, 3, rng), np.asarray(single.init_params))
-    np.testing.assert_allclose(models[0].predict_proba(X), single.predict_proba(X), rtol=1e-9, atol=1e-12)
+    np.testing.assert_allclose(models[0].predict_proba(X), single.predict_proba(X),
+                               rtol=1e-7 if on_device(models[0]) else 1e-9, atol=1e-12)
 
     T = np.exp(y / 4)
     lognormal = dict(Dist=ND.LogNormal, **kw)
     single = ngboost_neo.NGBRegressor(**dict(lognormal, device="cpu")).fit(X, T)
     models = fit_distributed(lambda: ngboost_neo.NGBRegressor(**lognormal), split(X, T, None, 2, rng),
                              np.asarray(single.init_params))
-    np.testing.assert_allclose(models[0].pred_param(X), single.pred_param(X), rtol=1e-9, atol=1e-12)
+    np.testing.assert_allclose(models[0].pred_param(X), single.pred_param(X),
+                               rtol=1e-7 if on_device(models[0]) else 1e-9, atol=1e-12)
 
 
 def test_distributed_rejects_python_callbacks_and_reports_lost_workers(device):
@@ -181,6 +211,7 @@ def test_distributed_multivariate_normal_and_beta(device):
     single = ngboost_neo.NGBRegressor(**dict(mvn, device="cpu")).fit(X, Y)
     models = fit_distributed(lambda: ngboost_neo.NGBRegressor(**mvn), split(X, Y, None, 3, rng),
                              np.asarray(single.init_params))
+    assert not on_device(models[0])  # the multivariate normal is scored on the CPU
     np.testing.assert_array_equal(models[0].pred_param(X), single.pred_param(X))
 
     y = 1 / (1 + np.exp(-(X[:, 0] + 0.5 * rng.randn(n))))
@@ -188,4 +219,45 @@ def test_distributed_multivariate_normal_and_beta(device):
     single = ngboost_neo.NGBRegressor(**dict(beta, device="cpu")).fit(X, y)
     models = fit_distributed(lambda: ngboost_neo.NGBRegressor(**beta), split(X, y, None, 2, rng),
                              np.asarray(single.init_params))
+    assert_matches_single(models[0], single, X)
+
+
+def test_group_with_a_cpu_worker_scores_on_the_host(device):
+    """The device loop and the host loop exchange different messages, so a group
+    uses the device loop only if every worker can. One CPU worker among GPU
+    workers: all of them score on the host, and the model is the CPU's exactly."""
+    if device == "cpu":
+        pytest.skip("needs a GPU device next to the CPU")
+    X, y = make_data(n=4000, seed=6)
+    rng = np.random.RandomState(0)
+    kw = dict(n_estimators=12, verbose=False, random_state=2, tree_method="hist")
+    single = ngboost_neo.NGBRegressor(device="cpu", **kw).fit(X, y)
+    devices = iter([device, "cpu", device])
+    lock = threading.Lock()
+
+    def make():
+        with lock:
+            return ngboost_neo.NGBRegressor(device=next(devices), **kw)
+
+    models = fit_distributed(make, split(X, y, None, 3, rng), np.asarray(single.init_params))
+    assert not any(on_device(m) for m in models)
     np.testing.assert_array_equal(models[0].pred_param(X), single.pred_param(X))
+
+
+def test_distributed_minibatches_on_device(device):
+    """Each worker draws its own rows; with GPU workers the whole iteration stays
+    on the devices. Every worker ends with the same model."""
+    X, y = make_data(n=9000, seed=7)
+    rng = np.random.RandomState(0)
+    kw = dict(n_estimators=25, verbose=False, random_state=1, learning_rate=0.1, tree_method="hist",
+              device=device, minibatch_frac=0.5, col_sample=0.8)
+    init = np.asarray(ngboost_neo.NGBRegressor(n_estimators=1, verbose=False).fit(X, y).init_params)
+    models = fit_distributed(lambda: ngboost_neo.NGBRegressor(**kw), split(X, y, None, 3, rng), init)
+    for other in models[1:]:
+        assert trees_of(other) == trees_of(models[0])
+        assert other.scalings == models[0].scalings
+    if device.split(":")[0] in ("cuda", "rocm", "gpu"):
+        assert on_device(models[0])
+    # the fit learned something: better than the starting distribution on the training rows
+    start = float(np.mean(0.5 * np.log(2 * np.pi * np.var(y)) + 0.5))
+    assert float(-models[0].pred_dist(X).logpdf(y).mean()) < start - 0.2

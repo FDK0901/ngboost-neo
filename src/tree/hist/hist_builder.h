@@ -39,9 +39,9 @@ Tree BuildHistTree(const BinnedMatrix& binned, HistDevice* device, const intp* r
                    Communicator* comm = nullptr);
 
 // The same for a session whose targets live on the device (see DeviceTrainer):
-// the batch is all n_rows rows of the data, and nothing per-row passes through
-// the host.
+// the batch is the device's current one (n_rows rows), and nothing per-row
+// passes through the host.
 Tree BuildHistTreeOnDevice(const BinnedMatrix& binned, HistSession* session, intp n_rows, const intp* cols,
-                           intp n_cols, const HistTreeParams& params, int n_threads);
+                           intp n_cols, const HistTreeParams& params, int n_threads, Communicator* comm = nullptr);
 
 }  // namespace ngb

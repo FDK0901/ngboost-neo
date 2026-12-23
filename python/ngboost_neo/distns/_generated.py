@@ -17,8 +17,10 @@ import numpy as np
 def kernel_matches(dist, kernel, size, target):
     """True if the native kernel reproduces `dist` (LogScore) on the probe points."""
     try:
-        from ngboost_neo import _core  # pylint: disable=import-outside-toplevel
+        from ngboost_neo import _core, _native  # pylint: disable=import-outside-toplevel
         from ngboost_neo.manifold import manifold  # pylint: disable=import-outside-toplevel
+
+        _native.ensure_numpy_backends()  # the kernel has to use NumPy's math before it is compared
         from ngboost_neo.scores import LogScore  # pylint: disable=import-outside-toplevel
 
         if not _core.has_kernel(kernel, "LogScore", False, int(size), 0.0):

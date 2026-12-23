@@ -10,9 +10,9 @@ the numerical libraries underneath. `tree_method="exact"` matches each of them.
 | Trees | `sklearn.tree.DecisionTreeRegressor` | `src/tree/exact/`: a port of scikit-learn 1.10.0's builder, splitter, partitioner, criterion and its (unstable) introsort, with the same xorshift feature order. Features are visited in scikit-learn's random order and the first of two equal splits wins, as there. |
 | Fused multiply-adds | Whatever the wheel's compiler emitted | Our code is compiled with `-ffp-contract=off`; `ngb::madd` fuses at exactly the places the macOS arm64 scikit-learn wheel does (found by disassembly) and nowhere on Linux, whose scikit-learn wheels (x86-64 and aarch64) do not fuse. SciPy's special functions are a separate case: its arm64 builds fuse on both systems, so the vendored copy is compiled to match. |
 | Sums and means | NumPy's pairwise summation | `src/numerics/reduce.h`, a port. |
-| `exp`, `log`, `pow`, ... | the platform libm (checked: NumPy equals libm for these on both platforms; `tanh` does not and is not used) | libm. |
+| `exp`, `log`, `log1p`, `power` | Whatever NumPy uses on the machine: the C library on arm64 and on x86-64 without AVX-512; its own vector code for `exp` and `log` and Intel's SVML for `log1p` and `power` on x86-64 with AVX-512, whose results differ from the C library's in the last bit for a few percent of the inputs | `src/numerics/npmath.h`. At import the kernels' functions are compared with NumPy's on a probe set (special values included) and set to the first that reproduces it: the C library; the C library with NumPy's NaN (glibc's `log` of a negative number has the sign bit set on x86-64, NumPy's has not); or NumPy's own inner loop, obtained through `ufunc._get_strided_loop` and called per element. `_native.ensure_numpy_backends()` reports the choice. |
 | Special functions | SciPy's `xsf` | `third_party/xsf`, the same source, compiled with the contraction setting of the SciPy wheel. |
-| `scipy.stats` densities | Python code in SciPy | `src/dist/scipy_compat.h`: the same formulas in the same order, including what SciPy returns outside a distribution's support. |
+| `scipy.stats` densities | Python code in SciPy | `src/dist/rows.h`: the same formulas in the same order, including what SciPy returns outside a distribution's support. |
 | Natural gradient | `np.linalg.solve`, falling back to `np.linalg.pinv` | The same LAPACK NumPy calls: Accelerate on macOS; on Linux the OpenBLAS inside the NumPy wheel, located and bound at import. A different LAPACK build differs in the last bit even for a 1×1 system. |
 
 ## Making it fast without changing the result
@@ -54,8 +54,8 @@ presorted orders, 1 and 8 threads) against scikit-learn.
 
 Beta and BetaBernoulli are defined in the reference by symbolic expressions that
 SymPy turns into NumPy code, so the order of operations is SymPy's choice. Their
-native kernels (`src/dist/factory.cc`) are transcriptions of the code SymPy
-1.14.0 generates. When the package is imported, each kernel is compared with
+native kernels (the last two in `src/dist/rows.h`) are transcriptions of the
+code SymPy 1.14.0 generates. When the package is imported, each kernel is compared with
 its Python class on 512 probe points; the kernel is used only if score, gradient
 and metric agree bit for bit, and otherwise the Python class keeps doing the
 work. A different SymPy version can therefore make these two slower, never
@@ -64,16 +64,29 @@ different.
 MultivariateNormal's reference code runs through batched BLAS calls; the exact
 mode leaves it to the Python class.
 
+## One source for the CPU and the GPU
+
+Every (distribution, score) pair is written once, as the score, gradient and
+metric of one row (`src/dist/rows.h`), over a small set of functions supplied
+by the caller. The CPU supplies NumPy's `exp` / `log` and SciPy's special
+functions (`src/dist/scipy_compat.h`), which gives the reference's bits. A GPU
+supplies the device's functions (`src/backend/gpu/dev_math.h`), which agree to
+rounding. So the exact mode and the GPU cannot drift apart in their formulas;
+`tests/hist/test_on_device.py` compares the two for every pair.
+
 ## Known gaps
 
 - A user-supplied base learner whose `predict` returns float32 (XGBoost's
   scikit-learn wrapper does): the reference then scales its predictions in
   single precision, while the callback path here converts them to float64
   first. Such fits agree to float32 rounding, not bit for bit.
-- Machines with AVX-512: NumPy uses its own vector `exp` and `log` there, which
-  the kernels do not reproduce. Not tested: none was available.
+- AVX-512 was verified under Intel's Software Development Emulator
+  (`sde64 -skx`, Skylake-X) on an AVX2 machine, where the whole of
+  `tests/parity` passes with NumPy's loops bound. It has not been run on
+  AVX-512 hardware; the emulator executes the same instructions, so a
+  difference there would be a surprise, but it is not a measurement.
 - Windows: not built or tested.
 
-Verified platforms: macOS arm64 (Apple M5), Linux x86-64 (two machines, AVX2)
-and Linux aarch64 (glibc, in a container on the same Apple machine). On each the
-whole of `tests/parity` passes.
+Verified platforms: macOS arm64 (Apple M5), Linux x86-64 (two machines, AVX2;
+and AVX-512 under the emulator) and Linux aarch64 (glibc, in a container on the
+Apple machine). On each the whole of `tests/parity` passes.

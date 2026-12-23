@@ -411,6 +411,106 @@ _BLAS_NAME_SCHEMES = (
 )
 
 
+_BACKENDS = None
+
+
+def ensure_numpy_backends():
+    """Bind NumPy's linear algebra and elementwise math once; returns what was bound."""
+    global _BACKENDS  # pylint: disable=global-statement
+    if _BACKENDS is None:
+        _BACKENDS = {"lapack": bind_numpy_lapack(), "math": bind_numpy_math()}
+    return _BACKENDS
+
+
+_NUMPY_LOOPS = {}  # function name -> capsule, kept alive while the loop is in use
+
+
+_SPECIAL = [0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 2.0, -2.0, np.inf, -np.inf, np.nan, -np.nan, 5e-324, -5e-324,
+            1e308, -1e308, 709.0, 710.0, -745.0, -746.0, 1e-300, -1e-300]
+
+
+def _math_probe(name):
+    """Inputs on which NumPy's `name` is compared with the kernels' version:
+    the special values first (zeros, infinities, NaNs of both signs, arguments
+    outside the domain), then random ones."""
+    rng = np.random.RandomState(20261224)
+    n = 4096
+    sp = np.array(_SPECIAL)
+    if name == "power":
+        a, b = np.meshgrid(sp, np.array(_SPECIAL + [1.0 / 3, 2.5, -2.5, 3.0]))
+        base = np.exp(rng.uniform(-20, 20, 3 * n))
+        return (np.concatenate([a.ravel(), base]), np.concatenate([b.ravel(), rng.uniform(-4, 4, 3 * n)]))
+    if name == "exp":
+        x = np.concatenate([rng.uniform(-745, 709, n), rng.randn(n) * 3, rng.randn(n) * 1e-3])
+    elif name == "log":
+        x = np.concatenate([np.exp(rng.uniform(-700, 700, n)), rng.uniform(0.5, 1.5, n), rng.uniform(0, 1e-300, n)])
+    else:
+        x = np.concatenate([rng.uniform(-0.999, 5, n), rng.randn(n) * 1e-5, np.exp(rng.uniform(-20, 20, n))])
+    return (np.concatenate([sp, x]),)
+
+
+def _numpy_loop(ufunc, nin):
+    """NumPy's float64 loop for `ufunc`, as the capsule _core.bind_numpy_loop takes."""
+    f8 = np.dtype(np.float64)
+    _, info = ufunc._resolve_dtypes_and_context((f8,) * nin + (None,))  # pylint: disable=protected-access
+    ufunc._get_strided_loop(info)  # pylint: disable=protected-access
+    return info
+
+
+def bind_numpy_math():
+    """Make the kernels compute exp, log, log1p and power the way NumPy does here.
+
+    Usually NumPy calls the C library for these and so do the kernels: nothing
+    to do ("libm"). On x86-64, glibc's log of a negative number is the NaN with
+    the sign bit set and NumPy's is the plain one: the kernels then use the C
+    library with NumPy's NaN ("libm+nan"). Where NumPy has its own vector code
+    (x86-64 with AVX-512) the results themselves differ in the last bit for a
+    few percent of the inputs, and the kernels are given NumPy's own loops
+    ("numpy"). Returns {name: mode}; "differs" means nothing reproduces NumPy,
+    so fits with tree_method="exact" can differ from the Python reference in
+    the last bits on this machine.
+    """
+    result = {}
+    for name, ufunc, nin in (("exp", np.exp, 1), ("log", np.log, 1), ("log1p", np.log1p, 1), ("power", np.power, 2)):
+        args = _math_probe(name)
+        n = len(args[0])
+        # one element at a time has to give what the element gets inside an
+        # array, or a loop called per element cannot stand in for NumPy
+        picks = np.concatenate([np.arange(min(n, 600)), np.arange(600, n, 7)])
+        with np.errstate(all="ignore"):
+            want = np.ascontiguousarray(ufunc(*args)).tobytes()
+            single = np.array([ufunc(*(a[i:i + 1] for a in args))[0] for i in picks])
+            in_array = np.ascontiguousarray(ufunc(*args))[picks]
+        mode = None
+        for candidate, plain_nan in (("libm", False), ("libm+nan", True)):
+            _core.bind_numpy_loop(name, None, plain_nan)
+            if _core.npmath_apply(name, *args) == want:
+                mode = candidate
+                break
+        if mode is None:
+            try:
+                info = _numpy_loop(ufunc, nin)
+                if (single.tobytes() == in_array.tobytes() and _core.bind_numpy_loop(name, info)
+                        and _core.npmath_apply(name, *args) == want):
+                    _NUMPY_LOOPS[name] = info
+                    mode = "numpy"
+            except Exception:  # pylint: disable=broad-exception-caught
+                mode = None
+        if mode is None:
+            _core.bind_numpy_loop(name, None, False)
+            mode = "differs"
+        result[name] = mode
+    if "differs" in result.values():
+        names = ", ".join(k for k, v in result.items() if v == "differs")
+        warnings.warn(
+            f"ngboost_neo cannot reproduce NumPy's {names} on this machine; fits with "
+            "tree_method='exact' may differ from the Python reference in the last bits.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    return result
+
+
 def bind_numpy_lapack():
     """Make the core call the BLAS / LAPACK that NumPy itself calls.
 

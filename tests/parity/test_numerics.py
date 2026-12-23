@@ -37,6 +37,12 @@ def test_sum_of_signed_zeros():
 
 @pytest.mark.parametrize("fn", ["exp", "log", "sqrt", "log1p"])
 def test_libm_matches_numpy(fn):
+    from ngboost_neo import _native
+
+    if _native.ensure_numpy_backends()["math"].get(fn, "libm") == "numpy":
+        # NumPy has its own vector code for this function on this machine and the
+        # kernels call that instead (test_elementwise_math_equals_numpy)
+        pytest.skip(f"NumPy does not use the C library for {fn} here")
     rng = np.random.RandomState(1)
     if fn == "exp":
         x = np.concatenate([rng.uniform(-745, 709, 200000), rng.randn(200000) * 3, [0.0, -0.0, np.inf, -np.inf, np.nan, 710.0, -746.0]])
@@ -163,3 +169,35 @@ def test_natural_gradient_raises_like_numpy_for_non_finite_singular_metric():
         Score()._natural_gradient(grad, metric)
     with pytest.raises(np.linalg.LinAlgError, match="SVD did not converge"):
         _core.natural_gradient(metric, grad, 1)
+
+
+# ---------------------------------------------------------------------------
+# exp / log / log1p / power as the kernels compute them == NumPy's, whichever
+# implementation NumPy uses on this machine (the C library, or its own vector
+# loops on x86-64 with AVX-512; see _native.bind_numpy_math).
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["exp", "log", "log1p", "power"])
+def test_elementwise_math_equals_numpy(name):
+    from ngboost_neo import _core, _native
+
+    assert _native.ensure_numpy_backends()["math"][name] in ("libm", "libm+nan", "numpy")
+    rng = np.random.RandomState(7)
+    n = 200_000
+    special = np.array(_native._SPECIAL)
+    if name == "exp":
+        args = (np.concatenate([rng.uniform(-745, 709, n), rng.randn(n) * 3, special]),)
+    elif name == "log":
+        args = (np.concatenate([np.exp(rng.uniform(-700, 700, n)), rng.uniform(0, 2, n), -rng.rand(100), special]),)
+    elif name == "log1p":
+        args = (np.concatenate([rng.uniform(-0.999, 5, n), rng.randn(n) * 1e-5, -1 - rng.rand(100), special]),)
+    else:
+        a, b = np.meshgrid(special, np.concatenate([special, [1 / 3, 2.5, -2.5, 3.0]]))
+        args = (np.concatenate([np.exp(rng.uniform(-20, 20, 2 * n)), -rng.rand(100), a.ravel()]),
+                np.concatenate([rng.uniform(-4, 4, 2 * n), rng.uniform(-3, 3, 100), b.ravel()]))
+    with np.errstate(all="ignore"):
+        want = getattr(np, name)(*args)
+    got = np.frombuffer(_core.npmath_apply(name, *args), dtype=np.float64)
+    # bit for bit, the sign and payload of every NaN included
+    assert got.tobytes() == np.ascontiguousarray(want).tobytes()

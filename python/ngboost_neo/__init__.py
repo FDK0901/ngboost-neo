@@ -18,7 +18,8 @@ __all__ = [
 
 __version__ = "0.1.0"
 
-# Use the same linear algebra NumPy uses (see _native.bind_numpy_lapack).
+# Use the linear algebra and the exp / log / power NumPy itself uses on this
+# machine (see _native.bind_numpy_lapack and _native.bind_numpy_math).
 from . import _native as _native  # noqa: E402  pylint: disable=wrong-import-position
 
-_native.bind_numpy_lapack()
+_native.ensure_numpy_backends()

@@ -61,26 +61,44 @@ are the ones that run fast on the NVIDIA card.
 
 ## Reading the GPU columns
 
-What runs on the device depends on the configuration:
+On CUDA and ROCm the whole iteration runs on the device: the parameters of
+every row, the scores, the gradients (with the small per-row solve of the
+natural gradient), the histograms, the line search and the update. The host
+picks the splits from the histograms. This holds for every distribution with a
+native kernel except MultivariateNormal, for both scores, censored data, row
+subsampling and distributed workers. On MLX only the histograms are built on
+the device (Metal has no 64-bit floats), so the Apple GPU is close to the CPU:
+10 to 60 % slower than 18 CPU threads in the table above.
 
-- **Normal with LogScore** (the default regressor), all rows in every
-  iteration, one process, on CUDA or ROCm: the parameters of every row, their
-  gradients, the line search, the update and the histograms all stay on the
-  device; the host only chooses the splits. On the first Linux machine a
-  1,000,000 x 50 fit of 20 iterations took 3.2 s on the GPU against 6.3 s on
-  the CPU (trees 1.4 s against 2.7 s, line search 0.12 s against 1.45 s,
-  gradients 0.02 s against 0.45 s).
-- **Everything else** (other distributions or scores, `minibatch_frac` below 1,
-  distributed fits, and MLX, which has no 64-bit floats on the device): only
-  the histograms are built on the device, and scores, gradients and the line
-  search run on the CPU. Then the GPU is close to the CPU in speed: the Apple
-  GPU is 10 to 60 % slower than 18 CPU threads in the table above.
+`bench/bench_device.py` on the first Linux machine (i7-4790, GTX 1650 Super),
+1,000,000 rows x 20 features, 10 iterations, best of two runs, CPU with all 8
+threads:
 
-What the result is: with scores on the host, the model built on CUDA, ROCm or
-MLX is byte-identical to the CPU `hist` model. With scores on the device it
-has the same trees and step sizes in the tests and parameters equal to within
-1e-9 (the device's `exp` and `log` differ from the host's in the last bit); a
-fit on a given device is reproducible byte for byte.
+| configuration | hist cpu | hist cuda | speed-up |
+|---|---|---|---|
+| Normal, LogScore | 2.12 | 0.90 | 2.4x |
+| Normal, CRPScore | 2.44 | 1.12 | 2.2x |
+| Normal, LogScore, `minibatch_frac=0.5` | 2.62 | 0.96 | 2.7x |
+| Laplace, LogScore | 2.34 | 0.95 | 2.5x |
+| T, LogScore | 11.53 | 7.49 | 1.5x |
+| LogNormal, LogScore | 3.10 | 1.28 | 2.4x |
+| Gamma, LogScore | 3.15 | 1.05 | 3.0x |
+| Poisson, LogScore | 2.19 | 1.28 | 1.7x |
+| Bernoulli (NGBClassifier) | 2.13 | 0.85 | 2.5x |
+| 5 classes (NGBClassifier) | 4.93 | 1.48 | 3.3x |
+| LogNormal, 30 % censored (NGBSurvival) | 3.40 | 1.37 | 2.5x |
+
+Fit time includes the starting fit of the distribution, which runs in SciPy on
+the CPU in every case; for T that is a numerical optimisation over all rows and
+takes most of the time in both columns.
+
+What the result is: the model built on CUDA or ROCm has the CPU model's trees
+and step sizes in the tests, and parameters equal to it within 1e-7 relative
+(the device's `exp`, `log`, `erfc` and `lgamma` differ from the CPU's in the
+last bit; two of the reference's formulas, the Fisher information of T's
+degrees of freedom and BetaBernoulli's metric, are badly conditioned and agree
+to 1e-4). A fit on a given device is reproducible bit for bit. The model built
+on MLX is the CPU model, byte for byte.
 
 ## Distributed
 
@@ -115,12 +133,14 @@ does not need those bits and could use vector maths (vForce, NEON, AVX2) there,
 which has not been done. Histogram building is scatter-adds and the exact
 mode's sorts are scalar by nature. On x86-64 the wheels of NumPy and SciPy and
 the core target the baseline instruction set with run-time dispatch in NumPy;
-AVX-512 machines are untested for bit parity because NumPy switches to its own
-vector `exp` / `log` there.
+on AVX-512 machines NumPy switches to its own vector `exp` / `log` (and Intel's
+SVML for `log1p` and `power`), and the kernels then call those same loops, one
+element at a time, to keep the reference's bits (see docs/parity.md).
 
 ## Reproducing
 
 ```sh
 PYTHONPATH=python python bench/bench_matrix.py --devices cpu,mlx --reference --exact-max-n 1000000
 PYTHONPATH=python python bench/bench_fit.py --n 1000000 --p 50 --methods hist --device cuda --breakdown
+PYTHONPATH=python python bench/bench_device.py --device cuda --n 1000000 --p 20
 ```

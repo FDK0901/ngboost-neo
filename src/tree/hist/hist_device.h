@@ -11,12 +11,15 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "dist/kernel.h"
 #include "ngb/config.h"
 #include "tree/hist/binning.h"
+#include "tree/tree_model.h"
 
 namespace ngb {
 
@@ -74,25 +77,37 @@ class HistSession {
   virtual void ApplySplitsSumSquares(const HistSplit*, intp, std::int32_t, intp, std::int64_t*) {}
 };
 
+// The host's gradients of some rows: (rows or null for all, their number, their
+// n x K parameters, natural?, n x K out).
+using HostGradient = std::function<void(const intp*, intp, const double*, bool, double*)>;
+
 // Keeps the parameters of every row, their gradients and the line search on a
-// device, so that a boosting iteration needs no per-row work on the host.
+// device, so that a boosting iteration needs no per-row work on the host. It
+// works on the rows of the device's current batch (HistDevice::SetBatch): the
+// score, the gradients, the trees and the line search use those rows, and the
+// update at the end of an iteration reaches every row of the data.
 class DeviceTrainer {
  public:
   virtual ~DeviceTrainer() = default;
   virtual intp n_params() const = 0;
-  // Weighted mean score at (parameters - scale * projection); scale == 0 is the
-  // score at the current parameters.
-  virtual double TotalScore(double scale) = 0;
-  // Gradients (natural or plain) at the current parameters. False if any is not finite.
+  // Sum over the batch rows of weight * score at (parameters - scale *
+  // projection); scale == 0 is the score at the current parameters.
+  virtual double ScoreSum(double scale) = 0;
+  // Gradients (natural or plain) of the batch rows at the current parameters.
+  // False if any is not finite.
   virtual bool Gradients(bool natural) = 0;
   // A session whose targets are gradient column j.
   virtual std::unique_ptr<HistSession> TreeSession(intp j) = 0;
-  // projection[:, j] = node_values[node of the row], after the tree of that session.
-  virtual void SetProjection(intp j, const double* node_values, intp n_nodes) = 0;
-  // Mean over rows of the Euclidean norm of the gradient rows (0) or projection rows (1).
-  virtual double MeanRowNorm(int which) = 0;
-  // parameters -= step * projection
+  // projection[:, j] = value of the node of each batch row, after the tree of
+  // that session has been grown.
+  virtual void SetProjection(intp j, const Tree& tree) = 0;
+  // Sum over the batch rows of the Euclidean norm of the gradient rows (0) or
+  // projection rows (1).
+  virtual double RowNormSum(int which) = 0;
+  // parameters -= step * (the trees' predictions), for every row of the data.
   virtual void Step(double step) = 0;
+  // How many gradient steps the host computed (exactly singular metrics).
+  virtual intp host_gradient_steps() const { return 0; }
 };
 
 // A device holding the binned training data.
@@ -107,12 +122,14 @@ class HistDevice {
   virtual void SetBatch(std::uint64_t batch_id, const intp* rows, intp n_rows, const intp* cols,
                         intp n_cols) = 0;
   virtual std::unique_ptr<HistSession> NewSession(int n_threads) = 0;
-  // A trainer for this distribution and score over all rows of the data (y, w
-  // and the n x K parameters are copied to the device), or null when the
-  // device cannot run it: the caller then keeps those steps on the host.
-  virtual std::unique_ptr<DeviceTrainer> NewTrainer(const std::string& /*dist*/, const std::string& /*score*/,
-                                                    intp /*n*/, const double* /*y*/, const double* /*w*/,
-                                                    const double* /*params*/) {
+  // A trainer for this distribution and score over the n rows of the data
+  // (the targets, w and the n x K parameters are copied to the device), or
+  // null when the device cannot run it: the caller then keeps those steps on
+  // the host. `host_gradient` is the host's gradient routine; a trainer calls
+  // it for the rare step in which a metric is exactly singular.
+  virtual std::unique_ptr<DeviceTrainer> NewTrainer(const KernelSpec& /*spec*/, intp /*n*/,
+                                                    const Targets& /*targets*/, const double* /*w*/,
+                                                    const double* /*params*/, HostGradient /*host_gradient*/) {
     return nullptr;
   }
 };

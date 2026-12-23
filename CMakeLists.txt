@@ -27,13 +27,11 @@ set(NGB_CORE_SOURCES
   src/collective/communicator.cc
   src/rng/mt19937.cc
   src/numerics/lapack.cc
+  src/numerics/npmath.cc
   src/data/features.cc
   src/dist/registry.cc
-  src/dist/normal.cc
-  src/dist/survival.cc
-  src/dist/univariate.cc
   src/dist/categorical.cc
-  src/dist/factory.cc
+  src/dist/row_kernels.cc
   src/dist/mvn.cc
   src/boost/native_manifold.cc
   src/boost/tree_learner.cc

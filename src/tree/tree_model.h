@@ -35,6 +35,9 @@ static_assert(sizeof(TreeNode) == 96, "TreeNode must match sklearn's Node");
 struct Tree {
   std::vector<TreeNode> nodes;
   std::vector<double> value;  // one value per node (single output)
+  // Histogram trees while a fit runs: the bin of each split (rows whose bin is
+  // <= it go left), -1 for leaves. A device routes rows with it. Empty otherwise.
+  std::vector<std::int32_t> hist_bin;
   intp max_depth = 0;
   intp n_features = 0;
 

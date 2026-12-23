@@ -983,6 +983,9 @@ class NGBoost:
             "device": device,
             # True when scores, gradients and the line search ran on the device too
             "on_device": bool(out["on_device"]),
+            # on-device fits: steps whose gradients the host computed, because a
+            # metric was exactly singular and needed the pseudo-inverse
+            "host_gradient_steps": int(out.get("host_gradient_steps", 0)),
             "threads": threads,
             "seconds": dict(out["timing"]),
         }

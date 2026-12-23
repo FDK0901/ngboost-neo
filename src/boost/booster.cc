@@ -463,13 +463,25 @@ FitOutput FitLoopOnDevice(Model* model, const BoosterConfig& cfg, HistContext* c
                           DeviceTrainer* trainer, const std::vector<ExactTreeSpec>& specs,
                           const DataRef& train, const double* sample_weight, Manifold* manifold,
                           const DataRef* val, const double* val_weight, MT19937* rng,
-                          const FitHooks& hooks) {
+                          const FitHooks& hooks, MT19937* row_rng) {
   FitOutput out;
   const intp n = train.n, p = train.p, k = trainer->n_params();
   const int nt = cfg.n_threads;
   PoolScope pool(nt);
   Stopwatch watch;
   const BinnedMatrix& binned = *context->binned;
+  Communicator* comm = cfg.comm;
+  if (row_rng == nullptr) row_rng = rng;
+
+  // The validation score, over this process or over all workers (as in FitLoop).
+  auto val_score = [&](const DataRef& d, const RowSet& r, const double* prm, const double* w) {
+    if (comm == nullptr) return manifold->TotalScore(d, r, prm, w);
+    double s[2];
+    manifold->ScoreSums(d, r, prm, w, &s[0], &s[1]);
+    comm->SumF64(s, 2);
+    if (s[1] == 0.0) throw ZeroWeightError();
+    return s[0] / s[1];
+  };
 
   std::vector<double> val_params;
   double best_val_loss = kInf;
@@ -479,11 +491,22 @@ FitOutput FitLoopOnDevice(Model* model, const BoosterConfig& cfg, HistContext* c
   }
   std::vector<intp> all_cols(static_cast<size_t>(p));
   for (intp j = 0; j < p; j++) all_cols[static_cast<size_t>(j)] = j;
+  std::vector<double> w_batch;
 
   const intp first_itr = static_cast<intp>(model->iterations.size());
   watch.Lap(&out.t_setup);
   for (intp itr = first_itr; itr < cfg.n_estimators + first_itr; itr++) {
-    // ---- the columns of this iteration (NGBoost.sample) ----
+    // ---- the rows and columns of this iteration (NGBoost.sample) ----
+    std::vector<intp> idxs;
+    bool all_rows = true;
+    if (cfg.minibatch_frac != 1.0) {
+      intp sample_size = static_cast<intp>(cfg.minibatch_frac * static_cast<double>(n));
+      if (sample_size > n)
+        throw SampleError("Cannot take a larger sample than population when 'replace=False'");
+      if (sample_size < 0) throw SampleError("Negative dimensions are not allowed");
+      idxs = row_rng->ChoiceNoReplace(n, sample_size);
+      all_rows = false;
+    }
     std::vector<intp> col_idx;
     if (cfg.col_sample != 1.0) {
       intp col_size = 0;
@@ -497,15 +520,46 @@ FitOutput FitLoopOnDevice(Model* model, const BoosterConfig& cfg, HistContext* c
     } else {
       col_idx = all_cols;
     }
+    const intp nb = all_rows ? n : static_cast<intp>(idxs.size());
     const intp n_cols = static_cast<intp>(col_idx.size());
-    context->device->SetBatch(static_cast<std::uint64_t>(itr), nullptr, n, col_idx.data(), n_cols);
+    context->device->SetBatch(static_cast<std::uint64_t>(itr), all_rows ? nullptr : idxs.data(), nb,
+                              col_idx.data(), n_cols);
     context->batch_id = static_cast<std::uint64_t>(itr);
 
+    // The weights of the batch: only their sum is needed on the host.
+    const double* wb = nullptr;
+    if (sample_weight != nullptr) {
+      if (all_rows) {
+        wb = sample_weight;
+      } else {
+        w_batch.resize(static_cast<size_t>(nb));
+        for (intp i = 0; i < nb; i++) w_batch[static_cast<size_t>(i)] = sample_weight[idxs[static_cast<size_t>(i)]];
+        wb = w_batch.data();
+      }
+    }
+    const double weight_sum =
+        wb == nullptr ? static_cast<double>(nb) : (nb > 0 ? NpSum(wb, nb) : 0.0);  // np.sum(weights)
+    // Weighted mean score of the batch at (parameters - scale * projection),
+    // over this process or over all workers.
+    auto total_score = [&](double scale) {
+      double s[2] = {trainer->ScoreSum(scale), weight_sum};
+      if (comm != nullptr) comm->SumF64(s, 2);
+      if (s[1] == 0.0) throw ZeroWeightError();
+      return s[0] / s[1];
+    };
+    auto mean_row_norm = [&](int which) {
+      double s[2] = {trainer->RowNormSum(which), static_cast<double>(nb)};
+      if (comm != nullptr) comm->SumF64(s, 2);
+      return s[0] / s[1];
+    };
+
     // ---- loss and gradient ----
-    const double loss = trainer->TotalScore(0.0);
+    const double loss = total_score(0.0);
     out.loss_list.push_back(loss);
     watch.Lap(&out.t_loss);
-    if (!trainer->Gradients(cfg.natural_gradient)) {
+    double not_finite = trainer->Gradients(cfg.natural_gradient) ? 0.0 : 1.0;
+    if (comm != nullptr) comm->MaxF64(&not_finite, 1);
+    if (not_finite != 0.0) {
       out.status = FitOutput::kNonFiniteGradient;
       out.status_itr = itr;
       out.failed_col_idx = col_idx;
@@ -518,7 +572,18 @@ FitOutput FitLoopOnDevice(Model* model, const BoosterConfig& cfg, HistContext* c
     rec.learners.resize(static_cast<size_t>(k));
     rec.seeds.assign(static_cast<size_t>(k), -1);
     for (intp j = 0; j < k; j++) {
-      ExactTreeParams resolved = ResolveExactTreeParams(specs[static_cast<size_t>(j)], n, sample_weight);
+      const ExactTreeSpec& spec = specs[static_cast<size_t>(j)];
+      ExactTreeParams resolved = ResolveExactTreeParams(spec, nb, wb);
+      if (comm != nullptr) {
+        // fractions of the sample count / weight refer to all workers' rows
+        std::int64_t n_all = nb;
+        comm->SumI64(&n_all, 1);
+        double w_all = weight_sum;
+        comm->SumF64(&w_all, 1);
+        ExactTreeParams global = ResolveExactTreeParams(spec, static_cast<intp>(n_all), nullptr);
+        global.min_weight_leaf = spec.min_weight_fraction_leaf * w_all;
+        resolved = global;
+      }
       HistTreeParams params;
       params.max_depth = resolved.max_depth;
       params.min_samples_split = resolved.min_samples_split;
@@ -526,34 +591,36 @@ FitOutput FitLoopOnDevice(Model* model, const BoosterConfig& cfg, HistContext* c
       params.min_weight_leaf = resolved.min_weight_leaf;
       params.min_impurity_decrease = resolved.min_impurity_decrease;
       std::unique_ptr<HistSession> session = trainer->TreeSession(j);
-      Tree tree = BuildHistTreeOnDevice(binned, session.get(), n, col_idx.data(), n_cols, params, nt);
-      trainer->SetProjection(j, tree.value.data(), tree.node_count());
+      Tree tree = BuildHistTreeOnDevice(binned, session.get(), nb, col_idx.data(), n_cols, params, nt, comm);
+      trainer->SetProjection(j, tree);
       rec.learners[static_cast<size_t>(j)] =
           std::make_unique<FittedHistTree>(std::move(tree), std::vector<std::int32_t>());
     }
     watch.Lap(&out.t_trees);
 
     // ---- line search (NGBoost.line_search) ----
-    const double base_norm = trainer->MeanRowNorm(1);
-    double scale = 1.0;
-    bool is_int = true;
+    const double base_norm = mean_row_norm(1);
+    LineSearchResult ls{1.0, 1};
     while (true) {
-      const double trial = trainer->TotalScore(scale);
-      if (!std::isfinite(trial) || trial > loss || scale > 256) break;
-      scale = scale * 2;
+      const double trial = total_score(ls.scale);
+      if (!std::isfinite(trial) || trial > loss || ls.scale > 256) break;
+      ls.scale = ls.scale * 2;
     }
     while (true) {
-      const double trial = trainer->TotalScore(scale);
-      if (scale * base_norm < cfg.tol) break;
+      const double trial = total_score(ls.scale);
+      if (ls.scale * base_norm < cfg.tol) break;
       if (std::isfinite(trial) && trial < loss) break;
-      scale = scale * 0.5;
-      is_int = false;
+      ls.scale = ls.scale * 0.5;
+      ls.is_int = 0;
     }
+    if (comm != nullptr) comm->Broadcast(&ls, sizeof(ls));  // rank 0 decides
+    const double scale = ls.scale;
     rec.scale = scale;
-    rec.scale_is_int = is_int;
+    rec.scale_is_int = ls.is_int != 0;
     rec.col_idx = col_idx;
     watch.Lap(&out.t_line_search);
 
+    // ---- params -= learning_rate * scale * predictions on all rows ----
     const double step = cfg.learning_rate * scale;
     trainer->Step(step);
 
@@ -568,7 +635,7 @@ FitOutput FitLoopOnDevice(Model* model, const BoosterConfig& cfg, HistContext* c
       }
       RowSet vrows;
       vrows.n = nv;
-      val_loss = manifold->TotalScore(*val, vrows, val_params.data(), val_weight);
+      val_loss = val_score(*val, vrows, val_params.data(), val_weight);
       out.val_loss_list.push_back(val_loss);
       if (val_loss < best_val_loss) {
         best_val_loss = val_loss;
@@ -589,7 +656,7 @@ FitOutput FitLoopOnDevice(Model* model, const BoosterConfig& cfg, HistContext* c
     if (stop) break;
 
     if (cfg.verbose && cfg.verbose_eval > 0 && itr % cfg.verbose_eval == 0 && hooks.on_verbose) {
-      hooks.on_verbose(itr, loss, val_loss, scale, trainer->MeanRowNorm(0) * scale);
+      hooks.on_verbose(itr, loss, val_loss, scale, mean_row_norm(0) * scale);
     }
     if (base_norm < cfg.tol) {
       if (cfg.verbose && hooks.on_message) hooks.on_message(1, itr, 0.0);

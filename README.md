@@ -21,7 +21,7 @@ gpu = NGBRegressor(device="cuda").fit(X, y)                       # or "rocm", "
 | `tree_method` | Where | What it guarantees |
 |---|---|---|
 | `"exact"` (what `"auto"` means on `device="cpu"`) | CPU | The same model as the Python reference with the same `random_state`: identical trees, step sizes, losses and predictions, byte for byte, on the same machine and library versions. |
-| `"hist"` (what `"auto"` means on any other device) | CPU, CUDA, ROCm, MLX, distributed | Statistically equivalent to the reference (held-out scores within one standard error over 10 seeds on the test datasets), and much faster. The model does not depend on the thread count or the number of workers, nor on the device while scores are computed on the host; when a GPU computes them too, it matches the CPU model to within rounding. |
+| `"hist"` (what `"auto"` means on any other device) | CPU, CUDA, ROCm, MLX, distributed | Statistically equivalent to the reference (held-out scores within one standard error over 10 seeds on the test datasets), and much faster. The model does not depend on the thread count or the number of workers. On CUDA and ROCm the scores are computed by the GPU's own `exp` / `log`, so the model has the CPU model's trees and parameters equal to rounding; on MLX it is the CPU model exactly. |
 
 `device` is `"cpu"` (default), `"cuda"`, `"cuda:N"`, `"rocm"`, `"rocm:N"`, `"mlx"`,
 or `"gpu"` for whichever GPU backend the build has. A device the build or the
@@ -29,9 +29,10 @@ machine does not have falls back to the CPU with a warning.
 
 ## What "bit for bit" covers
 
-Verified by `tests/parity` (576 tests) against the reference at commit `bfd2e22`
+Verified by `tests/parity` (580 tests) against the reference at commit `bfd2e22`
 with NumPy 2.5.5, SciPy 1.18.1 and scikit-learn 1.10.0, on macOS arm64, on
-Linux x86-64 (two machines) and on Linux aarch64 (in a container):
+Linux x86-64 (two AVX2 machines, and AVX-512 under Intel's SDE emulator) and
+on Linux aarch64 (in a container):
 
 - every built-in distribution with a closed-form metric, for `LogScore` and,
   where the reference has it, `CRPScore`: Normal, NormalFixedVar,
@@ -63,12 +64,19 @@ depends on.
   or SymPy-built distribution, a custom score, a loss monitor — is called back
   from the same loop with the reference's semantics. So are the four
   distributions with a Monte Carlo metric.
-- On a GPU (`cuda`, `rocm`, `mlx`) the histograms of the trees are built on
-  the device. For the default regressor (Normal with LogScore, all rows in
-  every iteration, one process) on CUDA and ROCm the parameters, gradients,
-  line search and update stay on the device as well, and the host only picks
-  the splits. Other distributions and scores, row subsampling, distributed fits
-  and MLX keep scoring on the CPU; see [docs/benchmarks.md](docs/benchmarks.md).
+- On CUDA and ROCm a fit stays on the GPU: the parameters of every row, the
+  scores, the gradients (with the per-row solve for the natural gradient), the
+  histograms, the line search and the update. The host picks the splits from
+  the histograms and adds up per-chunk sums. This holds for every distribution
+  listed above except MultivariateNormal, for both scores, for censored
+  survival data, with row and column subsampling, and for distributed workers.
+  The formulas are one source file (`src/dist/rows.h`) compiled for the CPU and
+  for the GPU. `model._state().report["on_device"]` says whether a fit ran
+  this way.
+- On MLX the histograms are built on the GPU and the scores on the CPU: Metal
+  has no float64, and this split keeps the model identical to the CPU's.
+  MultivariateNormal, user-supplied distributions and monitors are scored on
+  the CPU on every device.
 
 `model.base_models` holds real `sklearn.tree.DecisionTreeRegressor` objects
 (created on first access), so SHAP's `TreeExplainer`, pickling, `skops` and
@@ -87,9 +95,11 @@ model = DaskNGBRegressor(device="gpu").fit(dX, dy)     # dask arrays or datafram
 ```
 
 One worker process per device, joined by a small collective layer (a hub on the
-scheduler sums the workers' histograms and losses). With `minibatch_frac=1.0`
-and up to 2**20 rows the distributed model equals the single-process `hist`
-model. See [docs/distributed.md](docs/distributed.md).
+scheduler sums the workers' histograms and losses). GPU workers keep their
+share of the fit on their device. With `minibatch_frac=1.0` and up to 2**20
+rows the distributed model equals the single-process `hist` model (exactly
+with CPU scoring, to rounding with GPU scoring). `model.fit_report_` is the
+first worker's account of the fit. See [docs/distributed.md](docs/distributed.md).
 
 ## Building
 
@@ -129,8 +139,9 @@ scikit-learn < 1.3) fail in the reference itself and fail here in the same way.
 
 - `tree_method="exact"` exists on the CPU only, and its bit-for-bit promise is
   tied to the NumPy / SciPy / scikit-learn versions above; other versions are
-  expected to work but are not verified. Machines with AVX-512 and Windows have
-  not been tested (no such machine was available).
+  expected to work but are not verified. AVX-512 was verified under an emulator
+  (Skylake-X), not on hardware. Windows has not been built or tested (no such
+  machine was available).
 - `tree_method="hist"` needs `max_depth` between 1 and 12 and uses at most 255
   bins per feature.
 - Distributed fits run natively only: built-in distributions with a native

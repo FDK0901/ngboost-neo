@@ -96,14 +96,15 @@ FitOutput FitLoop(Model* model, const BoosterConfig& cfg, Manifold* manifold,
 // row_rng, when given, draws this worker's own row subsample.
 
 // The same loop with the parameters of every row, their gradients, the line
-// search and the update kept on a device (see DeviceTrainer). All rows take
-// part in every iteration (no row subsampling); the trees are histogram trees
-// grown from that device's histograms. `specs` holds one tree specification
-// per distribution parameter. A validation set is followed on the host.
+// search and the update kept on a device (see DeviceTrainer). The trees are
+// histogram trees grown from that device's histograms. `specs` holds one tree
+// specification per distribution parameter. A validation set is followed on
+// the host. With cfg.comm, every worker of the group has to run this loop (the
+// two loops exchange different messages).
 FitOutput FitLoopOnDevice(Model* model, const BoosterConfig& cfg, HistContext* context,
                           DeviceTrainer* trainer, const std::vector<ExactTreeSpec>& specs,
                           const DataRef& train, const double* sample_weight, Manifold* manifold,
                           const DataRef* val, const double* val_weight, MT19937* rng,
-                          const FitHooks& hooks);
+                          const FitHooks& hooks, MT19937* row_rng = nullptr);
 
 }  // namespace ngb

@@ -18,8 +18,10 @@ Because the histograms are integers, their sum does not depend on how the rows
 are split between workers. With `minibatch_frac=1.0` and up to 2**20 rows (the
 size up to which the bin boundaries use every row) the distributed model has
 the same splits, leaf values, step sizes and predictions as a single process
-with `tree_method="hist"`. This is tested for 1, 2 and 5 workers, for a Dask
-cluster of worker processes, and across two machines with different GPUs.
+with `tree_method="hist"`: exactly when the workers score on their CPUs, and
+with parameters equal to rounding when they score on their GPUs. This is tested
+for 1, 2 and 5 workers, for a Dask cluster of worker processes, and across two
+machines with different GPUs.
 
 ## Dask
 
@@ -53,9 +55,15 @@ dask worker tcp://<ip>:8786 --nworkers 1 --nthreads 4
 python tools/lan_dask_test.py tcp://<ip>:8786
 ```
 
-Workers of a distributed fit build their histograms on their device and
-compute scores on their CPU, whatever the device, so the model is the same for
-any mix of devices.
+GPU workers (CUDA or ROCm) keep their share of the fit on the device: the
+parameters, scores and gradients of their rows, their histograms and their part
+of the line search; only sums travel to the hub. The two ways of running an
+iteration exchange different messages, so the workers agree at the start: the
+device loop is used only if every worker can run it. A group with a CPU-only
+or MLX worker, or a distribution without a device kernel, scores on the CPUs
+(and still builds histograms on whatever devices there are). After a fit,
+`model.fit_report_` holds the first worker's account: `device`, `on_device`,
+timings.
 
 ## What is not supported
 
