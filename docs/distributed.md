@@ -2,7 +2,10 @@
 
 Layout: one worker process per device (one per GPU, or several CPU workers),
 each holding a share of the rows. Every worker runs the same boosting loop on
-its rows; a hub combines what has to be global.
+its rows, and the workers combine what has to be global among themselves with
+XGBoost's collective layer (`third_party/xgboost_collective`): integer sums by
+ring allreduce, rank 0's decisions down a binomial tree. A tracker (`Hub`)
+introduces the workers to each other and carries no training data.
 
 | Quantity | How it is made global |
 |---|---|
@@ -38,8 +41,9 @@ model.predict(dX)              # dask in, dask out; NumPy in, NumPy out
 DaskNGBSurvival().fit(dX, dT, dE, X_val=dXv, T_val=dTv, E_val=dEv)
 ```
 
-The hub runs in the scheduler process and listens on a free TCP port; workers
-must be able to reach the scheduler host on it. `device="gpu"` selects the GPU
+The tracker runs in the scheduler process and listens on a free TCP port.
+Workers must be able to reach the scheduler host on it, and each other on the
+port each of them opens. `device="gpu"` selects the GPU
 backend each worker's build has, so one setting serves a cluster with NVIDIA
 and AMD machines.
 
@@ -55,12 +59,12 @@ dask worker tcp://<ip>:8786 --nworkers 1 --nthreads 4
 python tools/lan_dask_test.py tcp://<ip>:8786
 ```
 
-GPU workers (CUDA or ROCm) keep their share of the fit on the device: the
+GPU workers keep their share of the fit on the device: the
 parameters, scores and gradients of their rows, their histograms and their part
-of the line search; only sums travel to the hub. The two ways of running an
+of the line search; only sums travel between workers. The two ways of running an
 iteration exchange different messages, so the workers agree at the start: the
 device loop is used only if every worker can run it. A group with a CPU-only
-or MLX worker, or a distribution without a device kernel, scores on the CPUs
+worker, or a distribution without a device kernel, scores on the CPUs
 (and still builds histograms on whatever devices there are). After a fit,
 `model.fit_report_` holds the first worker's account: `device`, `on_device`,
 timings.
@@ -69,6 +73,6 @@ timings.
 
 - Python callbacks (custom distributions or scores, other base learners, loss
   monitors) and `tree_method="exact"`: a clear error is raised.
-- The hub is a single point through which all sums pass, and a failed worker
-  ends the fit with an error; there is no recovery.
+- Recovery: a failed or killed worker ends the fit on every worker with an
+  exception; their processes live on.
 - Windows.

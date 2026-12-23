@@ -21,7 +21,7 @@ gpu = NGBRegressor(device="cuda").fit(X, y)                       # or "rocm", "
 | `tree_method` | Where | What it guarantees |
 |---|---|---|
 | `"exact"` (what `"auto"` means on `device="cpu"`) | CPU | The same model as the Python reference with the same `random_state`: identical trees, step sizes, losses and predictions, byte for byte, on the same machine and library versions. |
-| `"hist"` (what `"auto"` means on any other device) | CPU, CUDA, ROCm, MLX, distributed | Statistically equivalent to the reference (held-out scores within one standard error over 10 seeds on the test datasets), and much faster. The model does not depend on the thread count or the number of workers. On CUDA and ROCm the scores are computed by the GPU's own `exp` / `log`, so the model has the CPU model's trees and parameters equal to rounding; on MLX it is the CPU model exactly. |
+| `"hist"` (what `"auto"` means on any other device) | CPU, CUDA, ROCm, MLX, distributed | Statistically equivalent to the reference (held-out scores within one standard error over 10 seeds on the test datasets), and much faster. The model does not depend on the thread count or the number of workers. On a GPU the scores are computed by the GPU's own `exp` / `log`, so the model has the CPU model's trees and parameters equal to rounding. |
 
 `device` is `"cpu"` (default), `"cuda"`, `"cuda:N"`, `"rocm"`, `"rocm:N"`, `"mlx"`,
 or `"gpu"` for whichever GPU backend the build has. A device the build or the
@@ -64,19 +64,21 @@ depends on.
   or SymPy-built distribution, a custom score, a loss monitor — is called back
   from the same loop with the reference's semantics. So are the four
   distributions with a Monte Carlo metric.
-- On CUDA and ROCm a fit stays on the GPU: the parameters of every row, the
-  scores, the gradients (with the per-row solve for the natural gradient), the
-  histograms, the line search and the update. The host picks the splits from
-  the histograms and adds up per-chunk sums. This holds for every distribution
-  listed above except MultivariateNormal, for both scores, for censored
-  survival data, with row and column subsampling, and for distributed workers.
-  The formulas are one source file (`src/dist/rows.h`) compiled for the CPU and
-  for the GPU. `model._state().report["on_device"]` says whether a fit ran
-  this way.
-- On MLX the histograms are built on the GPU and the scores on the CPU: Metal
-  has no float64, and this split keeps the model identical to the CPU's.
-  MultivariateNormal, user-supplied distributions and monitors are scored on
-  the CPU on every device.
+- On a GPU a fit stays on the GPU: the parameters of every row, the scores, the
+  gradients (with the per-row solve for the natural gradient), the histograms,
+  the line search and the update. The host picks the splits from the histograms
+  and adds up per-chunk sums. This holds for every distribution listed above
+  (MultivariateNormal up to 5 dimensions; on MLX not MultivariateNormal beyond
+  one dimension nor more than 3 classes, which are scored on the CPU),
+  for both scores, for censored survival data, with row and column subsampling,
+  and for distributed workers. The formulas are one source file
+  (`src/dist/rows.h`) compiled for the CPU and the GPU and translated to Metal.
+  `model._state().report["on_device"]` says whether a fit ran this way.
+- Metal has no float64, so on MLX numbers are pairs of float32 (48 bits). Steps
+  whose values leave float32's range are computed by the CPU. Every score and
+  gradient is computed twice and compared (docs/benchmarks.md says why).
+- User-supplied distributions and monitors are scored on the CPU on every
+  device.
 
 `model.base_models` holds real `sklearn.tree.DecisionTreeRegressor` objects
 (created on first access), so SHAP's `TreeExplainer`, pickling, `skops` and
@@ -94,8 +96,8 @@ client = Client(...)                                   # for example one worker 
 model = DaskNGBRegressor(device="gpu").fit(dX, dy)     # dask arrays or dataframes
 ```
 
-One worker process per device, joined by a small collective layer (a hub on the
-scheduler sums the workers' histograms and losses). GPU workers keep their
+One worker process per device, joined by XGBoost's collective layer (workers
+exchange histograms and losses with each other directly). GPU workers keep their
 share of the fit on their device. With `minibatch_frac=1.0` and up to 2**20
 rows the distributed model equals the single-process `hist` model (exactly
 with CPU scoring, to rounding with GPU scoring). `model.fit_report_` is the

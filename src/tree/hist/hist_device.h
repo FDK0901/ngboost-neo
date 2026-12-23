@@ -112,6 +112,8 @@ class DeviceTrainer {
   // How many gradient steps the host computed (exactly singular metrics, or
   // values outside the device's floating-point range).
   virtual intp host_gradient_steps() const { return 0; }
+  // How often a result of the device failed its self-check and was recomputed.
+  virtual intp gpu_repeats() const { return 0; }
 };
 
 // A device holding the binned training data.

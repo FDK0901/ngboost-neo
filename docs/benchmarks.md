@@ -12,33 +12,34 @@ These are measurements on three particular machines, not promises.
 
 | n | p | reference | exact 1 thread | exact all threads | hist cpu | hist mlx |
 |---|---|---|---|---|---|---|
-| 10,000 | 10 | 0.30 | 0.13 | 0.05 | 0.01 | 0.02 |
-| 10,000 | 100 | 2.64 | 0.84 | 0.09 | 0.02 | 0.03 |
-| 100,000 | 10 | 3.53 | 2.02 | 0.47 | 0.05 | 0.06 |
-| 100,000 | 100 | 33.62 | 19.77 | 4.60 | 0.10 | 0.16 |
-| 1,000,000 | 10 | not run | 27.19 | 5.22 | 0.37 | 0.45 |
-| 1,000,000 | 100 | not run | 236.22 | 43.28 | 0.77 | 0.86 |
+| 10,000 | 10 | 0.30 | 0.13 | 0.05 | 0.02 | 0.05 |
+| 10,000 | 100 | 2.64 | 0.84 | 0.09 | 0.03 | 0.07 |
+| 100,000 | 10 | 3.53 | 2.02 | 0.47 | 0.06 | 0.08 |
+| 100,000 | 100 | 33.62 | 19.77 | 4.60 | 0.20 | 0.14 |
+| 1,000,000 | 10 | not run | 27.19 | 5.22 | 0.62 | 0.30 |
+| 1,000,000 | 100 | not run | 236.22 | 43.28 | 0.89 | 0.94 |
 
 - `exact` on one thread is 1.7 to 3 times faster than the reference and builds
   the identical model; on all threads it is 6 to 30 times faster. The exact
   mode has to reproduce scikit-learn's sorts, which bounds what it can gain.
 - `hist` is two orders of magnitude faster than the reference at 100,000 rows
   (33.6 s against 0.10 s at 100 features).
-- `hist` on the Apple GPU through MLX gives the same model as on the CPU and is
-  slightly slower than the 18 CPU threads at every size measured.
+- `hist` on the Apple GPU through MLX pays off for many rows and few features
+  (twice as fast as 18 CPU threads at 1,000,000 x 10) and not below 100,000
+  rows.
 
 ## Intel i7-4790 (8 threads) with a GTX 1650 Super, Linux, CUDA 13.2
 
 | n | p | exact 1 thread | exact all threads | hist cpu | hist cuda |
 |---|---|---|---|---|---|
 | 10,000 | 10 | 0.34 | 0.16 | 0.03 | 0.02 |
-| 10,000 | 100 | 2.43 | 0.62 | 0.08 | 0.09 |
-| 100,000 | 10 | 6.56 | 2.38 | 0.19 | 0.07 |
-| 100,000 | 100 | 59.75 | 20.85 | 0.58 | 0.43 |
-| 1,000,000 | 10 | not run | not run | 2.09 | 0.60 |
-| 1,000,000 | 100 | not run | not run | 6.56 | 3.92 |
+| 10,000 | 100 | 2.43 | 0.62 | 0.07 | 0.08 |
+| 100,000 | 10 | 6.56 | 2.38 | 0.17 | 0.07 |
+| 100,000 | 100 | 59.75 | 20.85 | 0.50 | 0.40 |
+| 1,000,000 | 10 | not run | not run | 1.81 | 0.59 |
+| 1,000,000 | 100 | not run | not run | 5.29 | 3.77 |
 
-From 100,000 rows up the GPU is 1.3 to 3.5 times faster than the 8 CPU threads.
+From 100,000 rows up the GPU is 1.2 to 3 times faster than the 8 CPU threads.
 
 ## Intel i9-9880H (16 threads) with a Radeon RX 5500M, Linux, ROCm 6.4
 
@@ -61,44 +62,48 @@ are the ones that run fast on the NVIDIA card.
 
 ## Reading the GPU columns
 
-On CUDA and ROCm the whole iteration runs on the device: the parameters of
-every row, the scores, the gradients (with the small per-row solve of the
-natural gradient), the histograms, the line search and the update. The host
-picks the splits from the histograms. This holds for every distribution with a
-native kernel except MultivariateNormal, for both scores, censored data, row
-subsampling and distributed workers. On MLX only the histograms are built on
-the device (Metal has no 64-bit floats), so the Apple GPU is close to the CPU:
-10 to 60 % slower than 18 CPU threads in the table above.
+The whole iteration runs on the device: the parameters of every row, the
+scores, the gradients (with the small per-row solve of the natural gradient),
+the histograms, the line search and the update. The host picks the splits from
+the histograms. Everything is queued, and the host waits only where it needs a
+result: twice per tree level.
 
-`bench/bench_device.py` on the first Linux machine (i7-4790, GTX 1650 Super),
+On MLX, MultivariateNormal beyond one dimension and more than 3 classes keep
+their scores on the CPU. Kernels that need more registers than the GPU has
+spill to stack memory, and on the test machine (Apple M5 Pro, macOS 27.3) that
+memory was corrupted at random, a SIMD group at a time, mostly when other programs
+used the GPU. The remaining formulas showed no such case in the tests
+(`tools/mlx_soak.py`), and every score and gradient is still computed twice and
+compared; `report["gpu_repeats"]` counts disagreements.
+
+`bench/bench_device.py` on the first Linux machine and on the Mac,
 1,000,000 rows x 20 features, 10 iterations, best of two runs, CPU with all 8
 threads:
 
-| configuration | hist cpu | hist cuda | speed-up |
-|---|---|---|---|
-| Normal, LogScore | 2.12 | 0.90 | 2.4x |
-| Normal, CRPScore | 2.44 | 1.12 | 2.2x |
-| Normal, LogScore, `minibatch_frac=0.5` | 2.62 | 0.96 | 2.7x |
-| Laplace, LogScore | 2.34 | 0.95 | 2.5x |
-| T, LogScore | 11.53 | 7.49 | 1.5x |
-| LogNormal, LogScore | 3.10 | 1.28 | 2.4x |
-| Gamma, LogScore | 3.15 | 1.05 | 3.0x |
-| Poisson, LogScore | 2.19 | 1.28 | 1.7x |
-| Bernoulli (NGBClassifier) | 2.13 | 0.85 | 2.5x |
-| 5 classes (NGBClassifier) | 4.93 | 1.48 | 3.3x |
-| LogNormal, 30 % censored (NGBSurvival) | 3.40 | 1.37 | 2.5x |
+| configuration | i7-4790 | GTX 1650 S | speed-up | M5 Pro CPU | M5 Pro GPU | speed-up |
+|---|---|---|---|---|---|---|
+| Normal, LogScore | 2.12 | 0.93 | 2.3x | 0.73 | 0.37 | 1.9x |
+| Normal, CRPScore | 2.43 | 1.09 | 2.2x | 0.98 | 0.49 | 2.0x |
+| Normal, LogScore, minibatch 0.5 | 2.61 | 0.96 | 2.7x | 1.02 | 0.40 | 2.5x |
+| Laplace, LogScore | 2.33 | 0.99 | 2.4x | 0.95 | 0.51 | 1.9x |
+| T, LogScore | 11.44 | 7.49 | 1.5x | 4.33 | 3.99 | 1.1x |
+| LogNormal, LogScore | 3.10 | 1.19 | 2.6x | 1.36 | 0.84 | 1.6x |
+| Gamma, LogScore | 3.17 | 1.08 | 2.9x | 1.13 | 0.74 | 1.5x |
+| Poisson, LogScore | 2.15 | 1.28 | 1.7x | 1.15 | 0.72 | 1.6x |
+| Bernoulli | 2.10 | 0.86 | 2.5x | 1.06 | 0.48 | 2.2x |
+| 5 classes | 4.90 | 1.55 | 3.2x | scored on the CPU | | |
+| LogNormal survival, 30% censored | 3.41 | 1.28 | 2.6x | not measured | | |
 
 Fit time includes the starting fit of the distribution, which runs in SciPy on
 the CPU in every case; for T that is a numerical optimisation over all rows and
 takes most of the time in both columns.
 
-What the result is: the model built on CUDA or ROCm has the CPU model's trees
+What the result is: the model built on a GPU has the CPU model's trees
 and step sizes in the tests, and parameters equal to it within 1e-7 relative
 (the device's `exp`, `log`, `erfc` and `lgamma` differ from the CPU's in the
 last bit; two of the reference's formulas, the Fisher information of T's
 degrees of freedom and BetaBernoulli's metric, are badly conditioned and agree
-to 1e-4). A fit on a given device is reproducible bit for bit. The model built
-on MLX is the CPU model, byte for byte.
+to 1e-4). A fit on a given device is reproducible bit for bit.
 
 ## Distributed
 

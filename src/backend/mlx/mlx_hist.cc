@@ -632,6 +632,7 @@ class MlxTrainer final : public DeviceTrainer {
 
   intp n_params() const override { return k_; }
   intp host_gradient_steps() const override { return host_steps_; }
+  intp gpu_repeats() const override { return repeats_; }
   intp nb() const { return d_->n_rows_; }
 
   static mx::array Run(mx::fast::CustomKernelFunction& f, const std::vector<mx::array>& in, size_t threads,
@@ -677,12 +678,12 @@ class MlxTrainer final : public DeviceTrainer {
         *d_->rows_, params_, y_, label_, event_,
         IntArray({static_cast<int>(k_), y_dim_, 0, has_label_, has_event_, weighted_, natural, 0}),
         mx::array(f, mx::Shape{8}, mx::float32)};
-    Checked([&] {
+    const double sum = Checked([&] {
       grads_ = Run(grad_, in, n, 2 * n * k);
       return std::make_pair(grads_, Run(grad_, in, n, 2 * n * k));
     });
-    if (Maxima()) return true;
-    // A singular metric, or values outside the range of float32.
+    if (std::isfinite(sum) && Maxima()) return true;
+    // Runs that do not agree, a singular metric, or values outside the range of float32.
     std::vector<double> p = BatchParams(), g(n * k);
     host_gradient_(HostRows(), nb(), p.data(), natural, g.data());
     host_steps_++;
@@ -786,12 +787,13 @@ class MlxTrainer final : public DeviceTrainer {
     have_projection_ = true;
   }
   // Evaluates a row formula twice and returns the sum of the values once both
-  // runs agree in every bit. The kernels of larger formulas spill to stack
+  // runs agree in every bit, or NaN (which sends the step to the host) if they
+  // do not after a few attempts. The kernels of larger formulas spill to stack
   // memory, which was seen to be corrupted now and then on a shared GPU (see
   // LoadRow); the damage is random, so two equal runs are right.
   template <class F>
   double Checked(F&& run) {
-    for (int attempt = 0; attempt < 20; attempt++) {
+    for (int attempt = 0; attempt < 4 && repeats_ < 20; attempt++) {
       std::pair<mx::array, mx::array> two = run();
       const size_t size = two.first.size(), c = (size + 127) / 128;
       mx::array out = Run(compare_, {two.first, two.second, IntArray({static_cast<int>(size / 2)})}, c, 3 * c);
@@ -807,7 +809,7 @@ class MlxTrainer final : public DeviceTrainer {
       if (same) return SumPairs(sums.data(), c);
       repeats_++;
     }
-    throw std::runtime_error("device='mlx': the GPU does not return reproducible results; use device='cpu'");
+    return std::numeric_limits<double>::quiet_NaN();
   }
   double ChunkSum(const mx::array& a) {
     const size_t c = Chunks(64);
@@ -972,9 +974,10 @@ std::unique_ptr<DeviceTrainer> MlxHistDevice::NewTrainer(const KernelSpec& spec,
   if (n <= 0 || n != n_total_ || targets.y_dim != (spec.dist == "MVN" ? spec.size : 1)) return nullptr;
   RowInfo info;
   if (!rows::VisitRow<DevMath>(spec, Describe{&info})) return nullptr;
-  // Unrolled code grows with the cube of K: larger problems keep their scores
-  // on the host.
-  if (info.k > 9) return nullptr;
+  // Four or more classes and two or more dimensions do not fit the registers,
+  // and with many rows some result is damaged in nearly every run (see
+  // LoadRow): their scores stay on the host. T, with three parameters, fits.
+  if (info.k > 2 && spec.dist != "T") return nullptr;
   info.y_dim = static_cast<int>(targets.y_dim);
   info.size = std::max<int>(1, static_cast<int>(spec.size));
   info.guarded = spec.dist == "Beta" || spec.dist == "BetaBernoulli";

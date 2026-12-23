@@ -661,7 +661,7 @@ NB_MODULE(_core, m) {
         size_t first = pm.model.iterations.size();
         ngb::FitOutput out;
         bool on_device = false;
-        intp host_gradient_steps = 0;
+        intp host_gradient_steps = 0, gpu_repeats = 0;
         // Everything per-row can stay on the device when the device has a
         // trainer for this distribution, every tree is a histogram tree and
         // nothing calls back into Python.
@@ -721,6 +721,7 @@ NB_MODULE(_core, m) {
                                        manifold.get(), val != nullptr ? &val_ref : nullptr, vw, &rng, hooks,
                                        row_rng.get());
             host_gradient_steps = trainer->host_gradient_steps();
+            gpu_repeats = trainer->gpu_repeats();
           } else {
             out = ngb::FitLoop(&pm.model, c, manifold.get(), learners, train_ref, w,
                                val != nullptr ? &val_ref : nullptr, vw, &rng, hooks, row_rng.get());
@@ -738,6 +739,7 @@ NB_MODULE(_core, m) {
         r["first_new_iteration"] = first;
         r["on_device"] = on_device;
         r["host_gradient_steps"] = host_gradient_steps;
+        r["gpu_repeats"] = gpu_repeats;
         nb::dict timing;
         timing["setup"] = out.t_setup;
         timing["loss"] = out.t_loss;

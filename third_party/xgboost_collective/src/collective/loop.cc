@@ -146,6 +146,7 @@ Result Loop::ProcessQueue(std::queue<Op>* p_queue) const {
 
 void Loop::Process() {
   auto set_rc = [this](Result&& rc) {
+    failed_ = true;
     std::lock_guard lock{rc_lock_};
     rc_ = std::forward<Result>(rc);
   };
@@ -179,6 +180,12 @@ void Loop::Process() {
       }
       lock.unlock();
 
+      // ngboost-neo: after a failure nothing more is attempted. Dropping the
+      // operations breaks their promises, which wakes the caller in Block().
+      if (failed_) {
+        continue;
+      }
+
       // Clear the local queue.
       auto rc = this->ProcessQueue(&qcopy);
 
@@ -201,7 +208,7 @@ void Loop::Process() {
 
 Result Loop::Stop() {
   // Finish all remaining tasks
-  CHECK_EQ(this->Block().OK(), this->rc_.OK());
+  (void)this->Block();  // ngboost-neo: a failure has been reported already
 
   // Notify the loop to stop
   std::unique_lock lock{mu_};
@@ -221,12 +228,25 @@ Result Loop::Stop() {
 }
 
 [[nodiscard]] Result Loop::Block() {
-  {
-    // Check whether the last op was successful, stop if not.
-    std::lock_guard<std::mutex> guard{rc_lock_};
-    if (!rc_.OK()) {
+  // ngboost-neo: once an operation has failed, end the loop here instead of
+  // waiting for operations that nobody will answer (upstream could hang when
+  // one failed just before the next was submitted).
+  if (failed_) {
+    {
+      std::lock_guard lock{mu_};
       stop_ = true;
     }
+    cv_.notify_one();
+    if (this->worker_.joinable()) {
+      this->worker_.join();
+    }
+    queue_ = {};
+    futures_.clear();
+    std::lock_guard<std::mutex> guard{rc_lock_};
+    if (!rc_.OK()) {
+      return std::move(rc_);
+    }
+    return Fail("The communicator has failed before.");
   }
   if (!this->worker_.joinable()) {
     std::lock_guard<std::mutex> guard{rc_lock_};

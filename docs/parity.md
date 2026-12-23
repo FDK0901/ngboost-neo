@@ -71,7 +71,8 @@ metric of one row (`src/dist/rows.h`), over a small set of functions supplied
 by the caller. The CPU supplies NumPy's `exp` / `log` and SciPy's special
 functions (`src/dist/scipy_compat.h`), which gives the reference's bits. A GPU
 supplies the device's functions (`src/backend/gpu/dev_math.h`), which agree to
-rounding. So the exact mode and the GPU cannot drift apart in their formulas;
+rounding. For Metal, `tools/gen_metal.py` translates the same file to pairs of
+float32. So the exact mode and the GPU cannot drift apart in their formulas;
 `tests/hist/test_on_device.py` compares the two for every pair.
 
 ## Known gaps

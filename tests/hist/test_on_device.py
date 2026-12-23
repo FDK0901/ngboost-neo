@@ -93,9 +93,9 @@ RTOL = {"T": 1e-3, "BetaBernoulli": 1e-4}
 
 
 def scored_on_host(dev, cpu, X):
-    """MLX leaves formulas with more than 9 parameters to the host, and then the
+    """MLX leaves more than 3 classes or 1 dimension to the host, and then the
     model is the CPU's, byte for byte."""
-    if not dev._state().report["device"].startswith("mlx") or dev.pred_param(X[:1]).shape[-1] <= 9:
+    if not dev._state().report["device"].startswith("mlx") or dev.pred_param(X[:1]).shape[-1] <= 3:
         return False
     assert dev._state().report["on_device"] is False
     assert dev.pred_param(X).tobytes() == cpu.pred_param(X).tobytes()

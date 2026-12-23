@@ -2,6 +2,7 @@
  * Copyright 2023-2024, XGBoost Contributors
  */
 #pragma once
+#include <atomic>              // for atomic
 #include <chrono>              // for seconds
 #include <condition_variable>  // for condition_variable
 #include <cstddef>             // for size_t
@@ -61,6 +62,7 @@ class Loop {
   std::mutex rc_lock_;  // lock for transferring error info.
 
   bool stop_{false};
+  std::atomic<bool> failed_{false};  // ngboost-neo: an operation has failed
   std::exception_ptr curr_exce_{nullptr};
   common::Monitor mutable timer_;
 

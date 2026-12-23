@@ -986,6 +986,8 @@ class NGBoost:
             # on-device fits: steps whose gradients the host computed, because a
             # metric was exactly singular and needed the pseudo-inverse
             "host_gradient_steps": int(out.get("host_gradient_steps", 0)),
+            # results of the GPU that failed their self-check and were recomputed (MLX)
+            "gpu_repeats": int(out.get("gpu_repeats", 0)),
             "threads": threads,
             "seconds": dict(out["timing"]),
         }
