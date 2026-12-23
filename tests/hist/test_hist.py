@@ -332,7 +332,7 @@ def test_everything_on_the_device(device, variant):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("p", [1, 2, 3, 5])
+@pytest.mark.parametrize("p", [1, 2, 3, 4, 5, 6])
 def test_mvn_kernel_agrees_with_python_class(p):
     from ngboost_neo import _core
     from ngboost_neo.manifold import manifold

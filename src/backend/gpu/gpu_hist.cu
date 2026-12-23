@@ -2,8 +2,10 @@
 // gpu_compat.h. The binned training matrix lives on the device; per tree the
 // host sends the fixed-point targets, and per level it gets back the integer
 // histograms of the nodes it asked for (tree/hist/hist_device.h).
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -46,11 +48,76 @@ struct DeviceArray {
   }
   void Zero(size_t n) {
     Reserve(n > 0 ? n : 1);
-    if (n > 0) Check(gpuMemset(ptr, 0, n * sizeof(T)), "memset");
+    if (n > 0) Check(gpuMemset(ptr, 0, n * sizeof(T), 0), "memset");
   }
   void Download(T* host, size_t n) const {
     if (n > 0) Check(gpuMemcpy(host, ptr, n * sizeof(T), gpuMemcpyDeviceToHost), "download");
   }
+};
+
+// Page-locked host memory. Everything the device does is queued on its default
+// stream, in order; the host waits only where it needs a result. Small uploads
+// are copied here first, so that they can be queued too instead of blocking,
+// and results come back through it at the full speed of the bus. This matters
+// on devices where every blocking operation costs milliseconds.
+class PinnedBuffer {
+ public:
+  ~PinnedBuffer() {
+    if (ptr_ != nullptr) (void)gpuHostFree(ptr_);
+  }
+  char* Reserve(size_t bytes) {
+    if (bytes > capacity_) {
+      if (ptr_ != nullptr) {
+        Check(gpuDeviceSynchronize(), "synchronisation");
+        (void)gpuHostFree(ptr_);
+        ptr_ = nullptr;
+        capacity_ = 0;
+      }
+      Check(gpuHostAlloc(&ptr_, bytes), "host allocation");
+      capacity_ = bytes;
+    }
+    return static_cast<char*>(ptr_);
+  }
+  size_t capacity() const { return capacity_; }
+
+ private:
+  void* ptr_ = nullptr;
+  size_t capacity_ = 0;
+};
+
+class Staging {
+ public:
+  // Queues a copy of host[0, n) into dst; `host` may be reused at once.
+  template <class T>
+  void Upload(DeviceArray<T>* dst, const T* host, size_t n) {
+    dst->Reserve(n > 0 ? n : 1);
+    if (n == 0) return;
+    const size_t bytes = n * sizeof(T);
+    if (bytes > kRing / 4) return dst->Upload(host, n);
+    char* base = ring_.Reserve(kRing);
+    if (used_ + bytes > kRing) {
+      Check(gpuDeviceSynchronize(), "synchronisation");  // everything staged has been read
+      used_ = 0;
+    }
+    std::memcpy(base + used_, host, bytes);
+    Check(gpuMemcpyAsync(dst->ptr, base + used_, bytes, gpuMemcpyHostToDevice, 0), "upload");
+    used_ += (bytes + 63) / 64 * 64;
+  }
+  // Copies n elements to page-locked memory and waits for them (and so for all
+  // work queued before). The pointer is valid until the next Fetch.
+  template <class T>
+  const T* Fetch(const T* device, size_t n) {
+    char* out = result_.Reserve(n * sizeof(T) > 65536 ? n * sizeof(T) : 65536);
+    if (n > 0) Check(gpuMemcpyAsync(out, device, n * sizeof(T), gpuMemcpyDeviceToHost, 0), "download");
+    Check(gpuDeviceSynchronize(), "device work");
+    used_ = 0;
+    return reinterpret_cast<const T*>(out);
+  }
+
+ private:
+  static constexpr size_t kRing = 4u << 20;
+  PinnedBuffer ring_, result_;
+  size_t used_ = 0;
 };
 
 constexpr int kBlock = 256;
@@ -130,7 +197,7 @@ class GpuHistDevice final : public HistDevice {
     }
     std::vector<std::int32_t> c(static_cast<size_t>(n_cols));
     for (intp j = 0; j < n_cols; j++) c[static_cast<size_t>(j)] = static_cast<std::int32_t>(cols[j]);
-    cols_.Upload(c.data(), c.size());
+    staging_.Upload(&cols_, c.data(), c.size());
   }
   std::unique_ptr<HistSession> NewSession(int) override { return std::make_unique<GpuHistSession>(this); }
   std::unique_ptr<DeviceTrainer> NewTrainer(const KernelSpec& spec, intp n, const Targets& targets, const double* w,
@@ -146,8 +213,9 @@ class GpuHistDevice final : public HistDevice {
   DeviceArray<std::int32_t> cols_;
   // per-tree state, reused from tree to tree
   DeviceArray<long long> qg_, qw_;
-  DeviceArray<std::int32_t> node_of_, slot_of_node_, left_child_, split_col_, split_bin_, missing_left_;
-  DeviceArray<unsigned long long> hg_, hw_, hc_;
+  DeviceArray<std::int32_t> node_of_, slot_of_node_, splits_;
+  DeviceArray<unsigned long long> hist_;  // sums of targets, counts, sums of weights: one after another
+  Staging staging_;
 };
 
 void GpuHistSession::Begin(const std::int64_t* qg, const std::int64_t* qw, const std::int32_t*) {
@@ -164,24 +232,25 @@ void RunHistKernel(GpuHistDevice& d, bool weighted, const std::int32_t* slot_of_
                    int n_slots, HistInts* out) {
   Check(gpuSetDevice(d.ordinal_), "device selection");
   const size_t total = static_cast<size_t>(n_slots) * static_cast<size_t>(d.n_cols_) * 256;
-  d.slot_of_node_.Upload(slot_of_node, static_cast<size_t>(n_nodes));
-  d.hg_.Zero(total);
-  d.hc_.Zero(total);
-  if (weighted) d.hw_.Zero(total);
-  if (d.n_rows_ > 0 && d.n_cols_ > 0 && total > 0) {
+  if (total == 0) return;
+  const size_t parts = weighted ? 3 : 2;
+  d.staging_.Upload(&d.slot_of_node_, slot_of_node, static_cast<size_t>(n_nodes));
+  d.hist_.Zero(total * parts);
+  unsigned long long* hg = d.hist_.ptr;
+  if (d.n_rows_ > 0) {
     dim3 grid(static_cast<unsigned>((d.n_rows_ + kBlock - 1) / kBlock), static_cast<unsigned>(d.n_cols_));
     HistKernel<<<grid, dim3(kBlock)>>>(d.bins_.ptr, d.n_total_, d.has_rows_ ? d.rows_.ptr : nullptr,
                                        static_cast<int>(d.n_rows_), d.cols_.ptr, static_cast<int>(d.n_cols_),
                                        d.node_of_.ptr, d.slot_of_node_.ptr, d.qg_.ptr,
-                                       weighted ? d.qw_.ptr : nullptr, d.hg_.ptr,
-                                       weighted ? d.hw_.ptr : nullptr, d.hc_.ptr);
+                                       weighted ? d.qw_.ptr : nullptr, hg, weighted ? hg + 2 * total : nullptr,
+                                       hg + total);
     Check(gpuGetLastError(), "histogram kernel launch");
-    Check(gpuDeviceSynchronize(), "histogram kernel");
   }
   // The caller zeroed `out`; the device histograms replace it.
-  d.hg_.Download(reinterpret_cast<unsigned long long*>(out->g.data()), total);
-  d.hc_.Download(reinterpret_cast<unsigned long long*>(out->c.data()), total);
-  if (weighted) d.hw_.Download(reinterpret_cast<unsigned long long*>(out->w.data()), total);
+  const unsigned long long* h = d.staging_.Fetch(d.hist_.ptr, total * parts);
+  std::memcpy(out->g.data(), h, total * 8);
+  std::memcpy(out->c.data(), h + total, total * 8);
+  if (weighted) std::memcpy(out->w.data(), h + 2 * total, total * 8);
 }
 
 void RunSplitKernel(GpuHistDevice& d, const HistSplit* splits, intp n_splits) {
@@ -190,26 +259,25 @@ void RunSplitKernel(GpuHistDevice& d, const HistSplit* splits, intp n_splits) {
   std::int32_t n_nodes = 0;
   for (intp s = 0; s < n_splits; s++)
     if (splits[s].node + 1 > n_nodes) n_nodes = splits[s].node + 1;
-  std::vector<std::int32_t> left(static_cast<size_t>(n_nodes), -1), col(static_cast<size_t>(n_nodes), 0),
-      bin(static_cast<size_t>(n_nodes), 0), miss(static_cast<size_t>(n_nodes), 0);
+  // left child (or -1), column, bin, missing-goes-left: four arrays in one
+  const size_t m = static_cast<size_t>(n_nodes);
+  std::vector<std::int32_t> a(4 * m, 0);
+  std::fill(a.begin(), a.begin() + n_nodes, -1);
   for (intp s = 0; s < n_splits; s++) {
     const size_t nd = static_cast<size_t>(splits[s].node);
-    left[nd] = splits[s].left_child;
-    col[nd] = splits[s].col;
-    bin[nd] = splits[s].bin;
-    miss[nd] = splits[s].missing_left;
+    a[nd] = splits[s].left_child;
+    a[m + nd] = splits[s].col;
+    a[2 * m + nd] = splits[s].bin;
+    a[3 * m + nd] = splits[s].missing_left;
   }
-  d.left_child_.Upload(left.data(), left.size());
-  d.split_col_.Upload(col.data(), col.size());
-  d.split_bin_.Upload(bin.data(), bin.size());
-  d.missing_left_.Upload(miss.data(), miss.size());
+  d.staging_.Upload(&d.splits_, a.data(), a.size());
+  if (d.n_rows_ == 0) return;
+  const std::int32_t* sp = d.splits_.ptr;
   dim3 grid(static_cast<unsigned>((d.n_rows_ + kBlock - 1) / kBlock));
   SplitKernel<<<grid, dim3(kBlock)>>>(d.bins_.ptr, d.n_total_, d.has_rows_ ? d.rows_.ptr : nullptr,
-                                      static_cast<int>(d.n_rows_), d.cols_.ptr, d.node_of_.ptr,
-                                      d.left_child_.ptr, d.split_col_.ptr, d.split_bin_.ptr,
-                                      d.missing_left_.ptr, n_nodes);
+                                      static_cast<int>(d.n_rows_), d.cols_.ptr, d.node_of_.ptr, sp, sp + m,
+                                      sp + 2 * m, sp + 3 * m, n_nodes);
   Check(gpuGetLastError(), "split kernel launch");
-  Check(gpuDeviceSynchronize(), "split kernel");
 }
 
 void GpuHistSession::BuildHistograms(const std::int32_t* slot_of_node, intp n_nodes, int n_slots,
@@ -249,10 +317,15 @@ __device__ inline void LoadParams(long long r, long long i, int k, const double*
   }
 }
 
-__device__ inline rows::RowT LoadTarget(long long r, const double* y, const long long* label,
-                                        const unsigned char* event) {
+// `yv` receives the y_dim values of the row and has to outlive the result.
+__device__ inline rows::RowT LoadTarget(long long r, const double* y, int y_dim, const long long* label,
+                                        const unsigned char* event, double* yv) {
   rows::RowT t;
-  t.y = y != nullptr ? y[r] : 0.0;
+  yv[0] = 0.0;
+  if (y != nullptr)
+    for (int j = 0; j < y_dim; j++) yv[j] = y[r * y_dim + j];
+  t.yv = yv;
+  t.y = yv[0];
   t.label = label != nullptr ? label[r] : 0;
   t.event = event != nullptr ? static_cast<int>(event[r]) : 1;
   return t;
@@ -263,14 +336,14 @@ __device__ inline rows::RowT LoadTarget(long long r, const double* y, const long
 // one of the row formulas of dist/rows.h, the same source the CPU kernels use.
 template <class Row>
 __global__ void RowScoreKernel(Row row, long long nb, int k, const std::uint32_t* rows, const double* params,
-                               const double* proj, double scale, const double* y, const long long* label,
-                               const unsigned char* event, const double* w, double* out) {
+                               const double* proj, double scale, const double* y, int y_dim,
+                               const long long* label, const unsigned char* event, const double* w, double* out) {
   const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= nb) return;
   const long long r = DataRow(i, rows);
-  double p[Row::kMaxK];
+  double p[Row::kMaxK], yv[rows::TargetWidth<Row>::kMax];
   LoadParams(r, i, k, params, proj, scale, p);
-  const double sc = row.Score(p, LoadTarget(r, y, label, event));
+  const double sc = row.Score(p, LoadTarget(r, y, y_dim, label, event, yv));
   out[i] = w != nullptr ? sc * w[r] : sc;
 }
 
@@ -344,21 +417,26 @@ __device__ inline int SmallGesv(int n, double* a, double* b, int* ipiv) {
 // this step, with its pseudo-inverse).
 template <class Row>
 __global__ void RowGradKernel(Row row, long long nb, int k, const std::uint32_t* rows, const double* params,
-                              const double* y, const long long* label, const unsigned char* event, int natural,
+                              const double* y, int y_dim, const long long* label, const unsigned char* event,
+                              int natural,
                               double* grads, int* flags) {
   const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= nb) return;
   const long long r = DataRow(i, rows);
-  double p[Row::kMaxK], g[Row::kMaxK];
+  double p[Row::kMaxK], g[Row::kMaxK], yv[rows::TargetWidth<Row>::kMax];
   LoadParams(r, i, k, params, nullptr, 0.0, p);
-  row.DScore(p, LoadTarget(r, y, label, event), g);
+  row.DScore(p, LoadTarget(r, y, y_dim, label, event, yv), g);
   if (natural) {
-    double m[Row::kMaxK * Row::kMaxK], a[Row::kMaxK * Row::kMaxK];
+    double m[Row::kMaxK * Row::kMaxK];
     int ipiv[Row::kMaxK];
     row.Metric(p, m);
-    for (int rr = 0; rr < k; rr++)
-      for (int c = 0; c < k; c++) a[rr + c * k] = m[rr * k + c];
-    if (SmallGesv(k, a, g, ipiv) != 0) flags[1] = 1;
+    for (int rr = 0; rr < k; rr++)  // to column-major
+      for (int c = 0; c < rr; c++) {
+        const double v = m[rr * k + c];
+        m[rr * k + c] = m[c * k + rr];
+        m[c * k + rr] = v;
+      }
+    if (SmallGesv(k, m, g, ipiv) != 0) flags[1] = 1;
   }
   bool bad = false;
   for (int j = 0; j < k; j++) {
@@ -528,7 +606,8 @@ class GpuTrainer : public DeviceTrainer {
       : d_(device), k_(k), n_(n), weighted_(w != nullptr), host_gradient_(std::move(host_gradient)) {
     Check(gpuSetDevice(d_->ordinal_), "device selection");
     const size_t rows = static_cast<size_t>(n);
-    if (targets.y != nullptr) y_.Upload(targets.y, rows);
+    y_dim_ = static_cast<int>(targets.y_dim);
+    if (targets.y != nullptr) y_.Upload(targets.y, rows * static_cast<size_t>(y_dim_));
     if (targets.label != nullptr) {
       std::vector<long long> label(targets.label, targets.label + n);
       label_.Upload(label.data(), rows);
@@ -545,8 +624,6 @@ class GpuTrainer : public DeviceTrainer {
     partial_d_.Reserve(static_cast<size_t>(Chunks(n)) * 3);
     partial_i_.Reserve(static_cast<size_t>(Chunks(n)) * 4);
     flags_.Reserve(2);
-    host_d_.resize(static_cast<size_t>(Chunks(n)) * 3);
-    host_i_.resize(static_cast<size_t>(Chunks(n)) * 4);
     trees_.resize(static_cast<size_t>(k_));
   }
 
@@ -565,8 +642,7 @@ class GpuTrainer : public DeviceTrainer {
     Check(gpuGetLastError(), "score kernel launch");
     ChunkSumKernel<<<dim3(Blocks(chunks)), dim3(kBlock)>>>(nb(), rows_d_.ptr, partial_d_.ptr);
     Check(gpuGetLastError(), "sum kernel launch");
-    partial_d_.Download(host_d_.data(), static_cast<size_t>(chunks));
-    return SumPartials(host_d_.data(), chunks);
+    return SumPartials(d_->staging_.Fetch(partial_d_.ptr, static_cast<size_t>(chunks)), chunks);
   }
 
   bool Gradients(bool natural) override {
@@ -575,8 +651,8 @@ class GpuTrainer : public DeviceTrainer {
     flags_.Zero(2);
     LaunchGradients(natural ? 1 : 0);
     Check(gpuGetLastError(), "gradient kernel launch");
-    int flags[2] = {0, 0};
-    flags_.Download(flags, 2);
+    const int* fetched = d_->staging_.Fetch(flags_.ptr, 2);
+    const int flags[2] = {fetched[0], fetched[1]};
     if (flags[1] == 0) return flags[0] == 0;
     // A metric was exactly singular. The host has the pseudo-inverse for that:
     // it computes the gradients of this step from the device's parameters.
@@ -608,7 +684,7 @@ class GpuTrainer : public DeviceTrainer {
     Check(gpuSetDevice(d_->ordinal_), "device selection");
     const size_t n_nodes = static_cast<size_t>(tree.node_count());
     DeviceTree& dt = trees_[static_cast<size_t>(j)];
-    dt.values.Upload(tree.value.data(), n_nodes);
+    d_->staging_.Upload(&dt.values, tree.value.data(), n_nodes);
     if (d_->has_rows_) {
       // the update will have to route every row of the data through this tree
       std::vector<std::int32_t> left(n_nodes), col(n_nodes), bin(n_nodes), missing(n_nodes);
@@ -619,16 +695,15 @@ class GpuTrainer : public DeviceTrainer {
         bin[i] = tree.hist_bin[i];
         missing[i] = node.missing_go_to_left != 0 ? 1 : 0;
       }
-      dt.left.Upload(left.data(), n_nodes);
-      dt.col.Upload(col.data(), n_nodes);
-      dt.bin.Upload(bin.data(), n_nodes);
-      dt.missing.Upload(missing.data(), n_nodes);
+      d_->staging_.Upload(&dt.left, left.data(), n_nodes);
+      d_->staging_.Upload(&dt.col, col.data(), n_nodes);
+      d_->staging_.Upload(&dt.bin, bin.data(), n_nodes);
+      d_->staging_.Upload(&dt.missing, missing.data(), n_nodes);
     }
     if (nb() == 0) return;
     ProjectionKernel<<<dim3(Blocks(nb())), dim3(kBlock)>>>(nb(), k_, static_cast<int>(j), d_->node_of_.ptr,
                                                            dt.values.ptr, proj_.ptr);
     Check(gpuGetLastError(), "projection kernel launch");
-    Check(gpuDeviceSynchronize(), "projection kernel");
   }
 
   double RowNormSum(int which) override {
@@ -639,8 +714,7 @@ class GpuTrainer : public DeviceTrainer {
     Check(gpuGetLastError(), "norm kernel launch");
     ChunkSumKernel<<<dim3(Blocks(chunks)), dim3(kBlock)>>>(nb(), rows_d_.ptr, partial_d_.ptr);
     Check(gpuGetLastError(), "sum kernel launch");
-    partial_d_.Download(host_d_.data(), static_cast<size_t>(chunks));
-    return SumPartials(host_d_.data(), chunks);
+    return SumPartials(d_->staging_.Fetch(partial_d_.ptr, static_cast<size_t>(chunks)), chunks);
   }
 
   void Step(double step) override {
@@ -659,7 +733,6 @@ class GpuTrainer : public DeviceTrainer {
         Check(gpuGetLastError(), "tree step kernel launch");
       }
     }
-    Check(gpuDeviceSynchronize(), "step kernel");
   }
 
   // rows_d_[i] = weight * score of batch row i at (params - scale * proj)
@@ -674,7 +747,7 @@ class GpuTrainer : public DeviceTrainer {
   };
 
   GpuHistDevice* d_;
-  int k_;
+  int k_, y_dim_ = 1;
   long long n_;
   bool weighted_;
   bool has_y_ = false, has_label_ = false, has_event_ = false;
@@ -686,8 +759,6 @@ class GpuTrainer : public DeviceTrainer {
   DeviceArray<unsigned long long> child_;
   DeviceArray<int> flags_;
   std::vector<DeviceTree> trees_;
-  std::vector<double> host_d_;
-  std::vector<long long> host_i_;
 };
 
 // The trainer of one (distribution, score) pair.
@@ -700,13 +771,13 @@ class GpuRowTrainer final : public GpuTrainer {
 
   void LaunchScore(const double* proj, double scale) override {
     RowScoreKernel<Row><<<dim3(Blocks(nb())), dim3(kBlock)>>>(
-        row_, nb(), k_, batch_rows(), params_.ptr, proj, scale, has_y_ ? y_.ptr : nullptr,
+        row_, nb(), k_, batch_rows(), params_.ptr, proj, scale, has_y_ ? y_.ptr : nullptr, y_dim_,
         has_label_ ? label_.ptr : nullptr, has_event_ ? event_.ptr : nullptr, weighted_ ? w_.ptr : nullptr,
         rows_d_.ptr);
   }
   void LaunchGradients(int natural) override {
     RowGradKernel<Row><<<dim3(Blocks(nb())), dim3(kBlock)>>>(
-        row_, nb(), k_, batch_rows(), params_.ptr, has_y_ ? y_.ptr : nullptr, has_label_ ? label_.ptr : nullptr,
+        row_, nb(), k_, batch_rows(), params_.ptr, has_y_ ? y_.ptr : nullptr, y_dim_, has_label_ ? label_.ptr : nullptr,
         has_event_ ? event_.ptr : nullptr, natural, grads_.ptr, flags_.ptr);
   }
 
@@ -728,12 +799,12 @@ void GpuTrainerSession::MaxAbs(double* max_wg, double* max_w, double* max_2) {
                                                       t.weighted_ ? t.w_.ptr : nullptr, t.batch_rows(),
                                                       t.partial_d_.ptr);
   Check(gpuGetLastError(), "max kernel launch");
-  t.partial_d_.Download(t.host_d_.data(), static_cast<size_t>(chunks) * 3);
+  const double* part = t.d_->staging_.Fetch(t.partial_d_.ptr, static_cast<size_t>(chunks) * 3);
   double m0 = 0.0, m1 = 0.0, m2 = 0.0;
   for (long long c = 0; c < chunks; c++) {
-    if (t.host_d_[3 * c] > m0) m0 = t.host_d_[3 * c];
-    if (t.host_d_[3 * c + 1] > m1) m1 = t.host_d_[3 * c + 1];
-    if (t.host_d_[3 * c + 2] > m2) m2 = t.host_d_[3 * c + 2];
+    if (part[3 * c] > m0) m0 = part[3 * c];
+    if (part[3 * c + 1] > m1) m1 = part[3 * c + 1];
+    if (part[3 * c + 2] > m2) m2 = part[3 * c + 2];
   }
   *max_wg = m0;
   *max_w = m1;
@@ -762,12 +833,12 @@ HistSession::Totals GpuTrainerSession::Quantise(int eg, int ew, int e2) {
                                                            t.weighted_ ? d.qw_.ptr : nullptr, t.q2_.ptr,
                                                            t.partial_i_.ptr);
   Check(gpuGetLastError(), "totals kernel launch");
-  t.partial_i_.Download(t.host_i_.data(), static_cast<size_t>(chunks) * 4);
+  const long long* part = d.staging_.Fetch(t.partial_i_.ptr, static_cast<size_t>(chunks) * 4);
   for (long long c = 0; c < chunks; c++) {
-    totals.qg += t.host_i_[4 * c];
-    totals.qw += t.host_i_[4 * c + 1];
-    totals.cnt += t.host_i_[4 * c + 2];
-    totals.q2 += t.host_i_[4 * c + 3];
+    totals.qg += part[4 * c];
+    totals.qw += part[4 * c + 1];
+    totals.cnt += part[4 * c + 2];
+    totals.q2 += part[4 * c + 3];
   }
   return totals;
 }
@@ -791,7 +862,8 @@ void GpuTrainerSession::ApplySplitsSumSquares(const HistSplit* splits, intp n_sp
   ChildSquaresKernel<<<dim3(Blocks(t.nb())), dim3(kBlock)>>>(t.nb(), t.q2_.ptr, t.weighted_ ? d.qw_.ptr : nullptr,
                                                             d.node_of_.ptr, first_child, t.child_.ptr);
   Check(gpuGetLastError(), "child sum kernel launch");
-  t.child_.Download(reinterpret_cast<unsigned long long*>(out), static_cast<size_t>(n_children));
+  std::memcpy(out, d.staging_.Fetch(t.child_.ptr, static_cast<size_t>(n_children)),
+              static_cast<size_t>(n_children) * sizeof(std::int64_t));
 }
 
 struct MakeGpuTrainer {
@@ -812,7 +884,8 @@ struct MakeGpuTrainer {
 std::unique_ptr<DeviceTrainer> GpuHistDevice::NewTrainer(const KernelSpec& spec, intp n, const Targets& targets,
                                                          const double* w, const double* params,
                                                          HostGradient host_gradient) {
-  if (n <= 0 || n != n_total_ || n >= (1ll << 31) || targets.y_dim != 1) return nullptr;
+  if (n <= 0 || n != n_total_ || n >= (1ll << 31)) return nullptr;
+  if (targets.y_dim != (spec.dist == "MVN" ? spec.size : 1)) return nullptr;
   std::unique_ptr<DeviceTrainer> trainer;
   MakeGpuTrainer make{&trainer, this, n, &targets, w, params, std::move(host_gradient)};
   rows::VisitRow<DevMath>(spec, make);

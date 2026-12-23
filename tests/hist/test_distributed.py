@@ -211,8 +211,7 @@ def test_distributed_multivariate_normal_and_beta(device):
     single = ngboost_neo.NGBRegressor(**dict(mvn, device="cpu")).fit(X, Y)
     models = fit_distributed(lambda: ngboost_neo.NGBRegressor(**mvn), split(X, Y, None, 3, rng),
                              np.asarray(single.init_params))
-    assert not on_device(models[0])  # the multivariate normal is scored on the CPU
-    np.testing.assert_array_equal(models[0].pred_param(X), single.pred_param(X))
+    assert_matches_single(models[0], single, X)
 
     y = 1 / (1 + np.exp(-(X[:, 0] + 0.5 * rng.randn(n))))
     beta = dict(Dist=ND.Beta, **kw)

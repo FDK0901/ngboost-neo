@@ -126,6 +126,18 @@ def test_regression_on_device(device, dist, score, kind):
     assert_same_model(dev, cpu, X, rtol=RTOL.get(dist, 1e-7))
 
 
+@pytest.mark.parametrize("p", [1, 2, 3, 4, 5])
+@pytest.mark.parametrize("minibatch_frac", [1.0, 0.5])
+def test_multivariate_normal_on_device(device, p, minibatch_frac):
+    _require(device)
+    X, y, rng = _data("real", n=4000)
+    Y = np.column_stack([y] + [0.5 * y * (-1) ** j + np.nan_to_num(X[:, j]) + 0.5 * rng.randn(len(y)) for j in range(1, p)])
+    kw = dict(COMMON, n_estimators=8, Dist=ND.MultivariateNormal(p), minibatch_frac=minibatch_frac)
+    dev = ngboost_neo.NGBRegressor(device=device, **kw).fit(X, Y)
+    cpu = ngboost_neo.NGBRegressor(device="cpu", **kw).fit(X, Y)
+    assert_same_model(dev, cpu, X, rtol=1e-6)
+
+
 @pytest.mark.parametrize("dist,kind", CLASSIFICATION, ids=[d for d, _ in CLASSIFICATION])
 def test_classification_on_device(device, dist, kind):
     _require(device)
@@ -247,7 +259,6 @@ def test_what_stays_on_the_host(device):
     rng = np.random.RandomState(1)
     X = rng.randn(3000, 5)
     y = X[:, 0] + 0.3 * rng.randn(3000)
-    Y2 = np.column_stack([y, X[:, 1] + 0.3 * rng.randn(3000)])
     base = dict(n_estimators=4, verbose=False, random_state=0, tree_method="hist", device=device)
     # a user-defined distribution (here: a subclass) is scored by its Python methods
 
@@ -256,7 +267,8 @@ def test_what_stays_on_the_host(device):
 
     m = ngboost_neo.NGBRegressor(Dist=MyNormal, **base).fit(X, y)
     assert m._state().report["on_device"] is False
-    # the multivariate normal has a native kernel on the CPU only
-    m = ngboost_neo.NGBRegressor(Dist=ND.MultivariateNormal(2), **base).fit(X, Y2)
+    # the device form of the multivariate normal goes up to 5 dimensions
+    Y6 = X[:, :1] + rng.randn(3000, 6)
+    m = ngboost_neo.NGBRegressor(Dist=ND.MultivariateNormal(6), **dict(base, n_estimators=1)).fit(X, Y6)
     assert m._state().report["on_device"] is False
     assert m._state().report["device"].startswith(device.split(":")[0])

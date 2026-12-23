@@ -4,7 +4,8 @@
 // np.tril_indices order, the diagonal through exp(.) + 1e-6), where the
 // precision matrix is L L^T. The reference evaluates these formulas with
 // batched NumPy matrix products; this kernel evaluates the same formulas with
-// its own arithmetic, so it agrees to rounding, not bit for bit. It is used by
+// its own arithmetic (dist/rows.h has the form for up to 5 dimensions that the
+// GPU shares; this one serves more), so it agrees to rounding, not bit for bit. It is used by
 // the histogram mode only; the exact mode keeps calling the Python class.
 #include <cmath>
 #include <vector>

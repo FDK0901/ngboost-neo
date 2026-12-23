@@ -13,7 +13,10 @@ using gpuError_t = hipError_t;
 #define gpuMalloc hipMalloc
 #define gpuFree hipFree
 #define gpuMemcpy hipMemcpy
-#define gpuMemset hipMemset
+#define gpuMemset hipMemsetAsync
+#define gpuMemcpyAsync hipMemcpyAsync
+#define gpuHostAlloc(p, n) hipHostMalloc(p, n, 0)
+#define gpuHostFree hipHostFree
 #define gpuMemcpyHostToDevice hipMemcpyHostToDevice
 #define gpuMemcpyDeviceToHost hipMemcpyDeviceToHost
 #define gpuDeviceSynchronize hipDeviceSynchronize
@@ -29,7 +32,10 @@ using gpuError_t = cudaError_t;
 #define gpuMalloc cudaMalloc
 #define gpuFree cudaFree
 #define gpuMemcpy cudaMemcpy
-#define gpuMemset cudaMemset
+#define gpuMemset cudaMemsetAsync
+#define gpuMemcpyAsync cudaMemcpyAsync
+#define gpuHostAlloc(p, n) cudaMallocHost(p, n)
+#define gpuHostFree cudaFreeHost
 #define gpuMemcpyHostToDevice cudaMemcpyHostToDevice
 #define gpuMemcpyDeviceToHost cudaMemcpyDeviceToHost
 #define gpuDeviceSynchronize cudaDeviceSynchronize

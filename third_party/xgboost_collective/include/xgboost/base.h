@@ -1,5 +1,6 @@
 // ngboost-neo: the few macros of xgboost/base.h the collective code uses.
 #pragma once
+#include <chrono>
 #include <cstdint>
 #define XGBOOST_DEVICE
 #define XGBOOST_EXPECT(cond, ret) (cond)

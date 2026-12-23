@@ -47,6 +47,7 @@ struct RowT {
   double y;            // regression value or survival time
   std::int64_t label;  // class index
   int event;           // 1 = event observed, 0 = censored
+  const double* yv;    // all values of the row, for multivariate targets
 };
 
 // Module-level constants of scipy.stats and of the reference.
@@ -76,41 +77,29 @@ NGB_HD inline double Sign(double x) {
   return x;
 }
 
+// Where the standardised value z falls. A density then reads
+//   if (where != kInside) return <value outside>; return <formula at z>;
+// (written out rather than passed as a closure: Metal has no closures).
+enum Where { kInside = 0, kInvalid = 1, kOutside = 2, kAbove = 3 };
+
 // `open_support` is for the distributions that alias _support_mask to
 // _open_support_mask (lognorm does): their density is taken as 0 at a and b.
-template <class M, class F>
-NGB_HD inline double ContLogpdf(double x, double loc, double scale, bool argcheck, double a, double b, F&& logpdf,
-                                bool open_support = false) {
-  double z = (x - loc) / scale;
+NGB_HD inline int DensityWhere(double z, double scale, bool argcheck, double a, double b, bool open_support) {
   bool cond0 = argcheck && (scale > 0);
   bool cond1 = (open_support ? ((a < z) && (z < b)) : ((a <= z) && (z <= b))) && (scale > 0);
-  if (!cond0 || IsNan(z)) return kNaN;
-  if (!cond1) return -kInf;
-  return logpdf(z) - M::Log(scale);
+  if (!cond0 || IsNan(z)) return kInvalid;
+  return cond1 ? kInside : kOutside;
 }
-
-template <class M, class F>
-NGB_HD inline double ContPdf(double x, double loc, double scale, bool argcheck, double a, double b, F&& pdf,
-                             bool open_support = false) {
-  double z = (x - loc) / scale;
-  bool cond0 = argcheck && (scale > 0);
-  bool cond1 = (open_support ? ((a < z) && (z < b)) : ((a <= z) && (z <= b))) && (scale > 0);
-  if (!cond0 || IsNan(z)) return kNaN;
-  if (!cond1) return 0.0;
-  return pdf(z) / scale;
-}
-
-template <class M, class F>
-NGB_HD inline double ContCdf(double x, double loc, double scale, bool argcheck, double a, double b, F&& cdf) {
-  double z = (x - loc) / scale;
+NGB_HD inline int CdfWhere(double z, double scale, bool argcheck, double a, double b) {
   bool cond0 = argcheck && (scale > 0);
   bool cond1 = (a < z) && (z < b) && (scale > 0);
-  bool cond2 = (z >= b) && cond0;
-  if (!cond0 || IsNan(z)) return kNaN;
-  if (cond2) return 1.0;
-  if (!cond1) return 0.0;
-  return cdf(z);
+  if (!cond0 || IsNan(z)) return kInvalid;
+  if (z >= b) return kAbove;
+  return cond1 ? kInside : kOutside;
 }
+NGB_HD inline double LogpdfOutside(int where) { return where == kInvalid ? kNaN : -kInf; }
+NGB_HD inline double PdfOutside(int where) { return where == kInvalid ? kNaN : 0.0; }
+NGB_HD inline double CdfOutside(int where) { return where == kInvalid ? kNaN : (where == kAbove ? 1.0 : 0.0); }
 
 // _norm_logpdf(z) = -z**2 / 2.0 - _norm_pdf_logC
 template <class M>
@@ -126,15 +115,24 @@ NGB_HD inline double NormPdfStd(double z) {
 // norm.logpdf / pdf / cdf with loc and scale
 template <class M>
 NGB_HD inline double NormLogpdf(double x, double loc, double scale) {
-  return ContLogpdf<M>(x, loc, scale, true, -kInf, kInf, [](double z) { return NormLogpdfStd<M>(z); });
+  double z = (x - loc) / scale;
+  int at = DensityWhere(z, scale, true, -kInf, kInf, false);
+  if (at != kInside) return LogpdfOutside(at);
+  return NormLogpdfStd<M>(z) - M::Log(scale);
 }
 template <class M>
 NGB_HD inline double NormPdf(double x, double loc, double scale) {
-  return ContPdf<M>(x, loc, scale, true, -kInf, kInf, [](double z) { return NormPdfStd<M>(z); });
+  double z = (x - loc) / scale;
+  int at = DensityWhere(z, scale, true, -kInf, kInf, false);
+  if (at != kInside) return PdfOutside(at);
+  return NormPdfStd<M>(z) / scale;
 }
 template <class M>
 NGB_HD inline double NormCdf(double x, double loc, double scale) {
-  return ContCdf<M>(x, loc, scale, true, -kInf, kInf, [](double z) { return M::ndtr(z); });
+  double z = (x - loc) / scale;
+  int at = CdfWhere(z, scale, true, -kInf, kInf);
+  if (at != kInside) return CdfOutside(at);
+  return M::ndtr(z);
 }
 // sp.stats.norm.pdf(z), sp.stats.norm.cdf(z): loc = 0, scale = 1
 template <class M>
@@ -275,21 +273,22 @@ constexpr double kLogNormalEps = 1e-5;
 // lognorm(s, scale).logpdf(t)
 template <class M>
 NGB_HD inline double LognormLogpdf(double t, double s, double scale) {
-  return ContLogpdf<M>(
-      t, 0.0, scale, s > 0, 0.0, kInf,
-      [s](double z) {
-        // _lognorm_logpdf: -inf at z == 0, else
-        //   -log(z)**2 / (2 * s**2) - log(s * z * sqrt(2*pi))
-        if (!(z != 0)) return -kInf;
-        double lz = M::Log(z);
-        return -(lz * lz) / (2 * (s * s)) - M::Log(s * z * M::C().sqrt_2pi);
-      },
-      /*open_support=*/true);  // lognorm_gen._support_mask = _open_support_mask
+  double z = (t - 0.0) / scale;
+  int at = DensityWhere(z, scale, s > 0, 0.0, kInf, true);  // lognorm_gen._support_mask = _open_support_mask
+  if (at != kInside) return LogpdfOutside(at);
+  // _lognorm_logpdf: -inf at z == 0, else
+  //   -log(z)**2 / (2 * s**2) - log(s * z * sqrt(2*pi))
+  if (!(z != 0)) return -kInf - M::Log(scale);
+  double lz = M::Log(z);
+  return (-(lz * lz) / (2 * (s * s)) - M::Log(s * z * M::C().sqrt_2pi)) - M::Log(scale);
 }
 // lognorm(s, scale).cdf(t)
 template <class M>
 NGB_HD inline double LognormCdf(double t, double s, double scale) {
-  return ContCdf<M>(t, 0.0, scale, s > 0, 0.0, kInf, [s](double z) { return M::ndtr(M::Log(z) / s); });
+  double z = (t - 0.0) / scale;
+  int at = CdfWhere(z, scale, s > 0, 0.0, kInf);
+  if (at != kInside) return CdfOutside(at);
+  return M::ndtr(M::Log(z) / s);
 }
 
 template <class M>
@@ -384,11 +383,17 @@ constexpr double kExponEps = 1e-10;
 
 template <class M>
 NGB_HD inline double ExponLogpdf(double t, double scale) {
-  return ContLogpdf<M>(t, 0.0, scale, true, 0.0, kInf, [](double z) { return -z; });
+  double z = (t - 0.0) / scale;
+  int at = DensityWhere(z, scale, true, 0.0, kInf, false);
+  if (at != kInside) return LogpdfOutside(at);
+  return -z - M::Log(scale);
 }
 template <class M>
 NGB_HD inline double ExponCdf(double t, double scale) {
-  return ContCdf<M>(t, 0.0, scale, true, 0.0, kInf, [](double z) { return -M::sp_expm1(-z); });
+  double z = (t - 0.0) / scale;
+  int at = CdfWhere(z, scale, true, 0.0, kInf);
+  if (at != kInside) return CdfOutside(at);
+  return -M::sp_expm1(-z);
 }
 
 template <class M>
@@ -451,8 +456,10 @@ struct LaplaceLog {
     double loc = p[0];
     double scale = M::Exp(p[1]);
     // laplace has no _logpdf of its own: log(_pdf(z)) with _pdf = 0.5*exp(-abs(z))
-    return -ContLogpdf<M>(t.y, loc, scale, true, -kInf, kInf,
-                          [](double z) { return M::Log(0.5 * M::Exp(-Abs(z))); });
+    double z = (t.y - loc) / scale;
+    int at = DensityWhere(z, scale, true, -kInf, kInf, false);
+    if (at != kInside) return -LogpdfOutside(at);
+    return -((M::Log(0.5 * M::Exp(-Abs(z)))) - M::Log(scale));
   }
   NGB_HD void DScore(const double* p, const RowT& t, double* out) const {
     double loc = p[0];
@@ -504,8 +511,10 @@ struct HalfNormalLog {
   NGB_HD int n_params() const { return 1; }
   NGB_HD double Score(const double* p, const RowT& t) const {
     double scale = M::Exp(p[0]);
-    return -ContLogpdf<M>(t.y, 0.0, scale, true, 0.0, kInf,
-                          [](double z) { return M::C().half_log_2_over_pi - z * z / 2.0; });
+    double z = (t.y - 0.0) / scale;
+    int at = DensityWhere(z, scale, true, 0.0, kInf, false);
+    if (at != kInside) return -LogpdfOutside(at);
+    return -((M::C().half_log_2_over_pi - z * z / 2.0) - M::Log(scale));
   }
   NGB_HD void DScore(const double* p, const RowT& t, double* out) const {
     double scale = M::Exp(p[0]);
@@ -526,9 +535,10 @@ struct GammaLog {
     double alpha = M::Exp(p[0]);
     double beta = M::Exp(p[1]);
     double scale = 1 / beta;
-    return -ContLogpdf<M>(t.y, 0.0, scale, alpha > 0, 0.0, kInf, [alpha](double z) {
-      return M::xlogy(alpha - 1.0, z) - z - M::gammaln(alpha);
-    });
+    double z = (t.y - 0.0) / scale;
+    int at = DensityWhere(z, scale, alpha > 0, 0.0, kInf, false);
+    if (at != kInside) return -LogpdfOutside(at);
+    return -((M::xlogy(alpha - 1.0, z) - z - M::gammaln(alpha)) - M::Log(scale));
   }
   NGB_HD void DScore(const double* p, const RowT& t, double* out) const {
     double alpha = M::Exp(p[0]);
@@ -586,9 +596,10 @@ struct WeibullLog {
   NGB_HD double Score(const double* p, const RowT& t) const {
     double c = M::Exp(p[0]);
     double scale = M::Exp(p[1]);
-    return -ContLogpdf<M>(t.y, 0.0, scale, c > 0, 0.0, kInf, [c](double z) {
-      return M::Log(c) + M::xlogy(c - 1, z) - M::Pow(z, c);
-    });
+    double z = (t.y - 0.0) / scale;
+    int at = DensityWhere(z, scale, c > 0, 0.0, kInf, false);
+    if (at != kInside) return -LogpdfOutside(at);
+    return -((M::Log(c) + M::xlogy(c - 1, z) - M::Pow(z, c)) - M::Log(scale));
   }
   NGB_HD void DScore(const double* p, const RowT& t, double* out) const {
     double shape = M::Exp(p[0]);
@@ -613,10 +624,12 @@ struct WeibullLog {
 // t(df, loc, scale).logpdf(y)
 template <class M>
 NGB_HD inline double TLogpdf(double y, double loc, double scale, double df) {
-  return ContLogpdf<M>(y, loc, scale, df > 0, -kInf, kInf, [df](double x) {
-    if (df == kInf) return NormLogpdfStd<M>(x);
-    return M::Log(M::poch_half(0.5 * df)) - 0.5 * (M::Log(df) + M::C().log_pi) - (df + 1) / 2 * M::Log1p(x * x / df);
-  });
+  double x = (y - loc) / scale;
+  int at = DensityWhere(x, scale, df > 0, -kInf, kInf, false);
+  if (at != kInside) return LogpdfOutside(at);
+  if (df == kInf) return NormLogpdfStd<M>(x) - M::Log(scale);
+  return (M::Log(M::poch_half(0.5 * df)) - 0.5 * (M::Log(df) + M::C().log_pi) - (df + 1) / 2 * M::Log1p(x * x / df)) -
+         M::Log(scale);
 }
 
 // T: params = (loc, log scale, log df), df capped at max_df.
@@ -884,6 +897,124 @@ struct BetaBernoulliLog {
 };
 
 // =============================================================================
+// Multivariate normal with a log score, for up to MaxP dimensions:
+// ngboost/distns/multivariate_normal.py (dist/mvn.cc serves more on the CPU).
+//
+// params = the p means, then the lower triangle of L row by row (the diagonal
+// through exp(.) + 1e-6); the precision matrix is L L^T. The reference uses
+// batched matrix products, so this agrees with it to rounding, not bit for bit.
+// =============================================================================
+template <class M, int MaxP>
+struct MvnLog {
+  enum { kMaxY = MaxP, kMaxK = MaxP * (MaxP + 3) / 2 };
+  explicit MvnLog(int p) : p_(p) {}
+  NGB_HD int n_params() const { return p_ * (p_ + 3) / 2; }
+  // position of L[r][c] among the parameters, less p
+  NGB_HD static int At(int r, int c) { return r * (r + 1) / 2 + c; }
+
+  NGB_HD void BuildL(const double* prm, double* L) const {
+    const int p = p_;
+    for (int r = 0; r < p; r++)
+      for (int c = 0; c < p; c++) {
+        double v = 0.0;
+        if (c < r) v = prm[p + At(r, c)];
+        if (c == r) v = M::Exp(prm[p + At(r, c)]) + 1e-6;
+        L[r * p + c] = v;
+      }
+  }
+  // diff = loc - y, eta = L^T diff
+  NGB_HD void Summaries(const double* prm, const RowT& t, double* L, double* diff, double* eta) const {
+    const int p = p_;
+    BuildL(prm, L);
+    for (int a = 0; a < p; a++) diff[a] = prm[a] - t.yv[a];
+    for (int j = 0; j < p; j++) {
+      double acc = 0.0;
+      for (int a = j; a < p; a++) acc += L[a * p + j] * diff[a];
+      eta[j] = acc;
+    }
+  }
+  NGB_HD double Score(const double* prm, const RowT& t) const {
+    const int p = p_;
+    double L[MaxP * MaxP], diff[MaxP], eta[MaxP];
+    Summaries(prm, t, L, diff, eta);
+    double s = 0.0, logdet = 0.0;
+    for (int j = 0; j < p; j++) {
+      s += eta[j] * eta[j];
+      logdet += M::Log(L[j * p + j]);
+    }
+    return -(-0.5 * s + logdet - p * M::C().norm_pdf_logC);
+  }
+  NGB_HD void DScore(const double* prm, const RowT& t, double* g) const {
+    const int p = p_;
+    double L[MaxP * MaxP], diff[MaxP], eta[MaxP];
+    Summaries(prm, t, L, diff, eta);
+    for (int a = 0; a < p; a++) {  // L eta
+      double acc = 0.0;
+      for (int j = 0; j <= a; j++) acc += L[a * p + j] * eta[j];
+      g[a] = acc;
+    }
+    for (int r = 0; r < p; r++) {
+      for (int c = 0; c < r; c++) g[p + At(r, c)] = eta[c] * diff[r];
+      g[p + At(r, r)] = diff[r] * eta[r] * L[r * p + r] - 1;
+    }
+  }
+  NGB_HD void Metric(const double* prm, double* fi) const {
+    const int p = p_, k = n_params();
+    double L[MaxP * MaxP], Li[MaxP * MaxP], cov[MaxP * MaxP];
+    BuildL(prm, L);
+    for (int a = 0; a < k * k; a++) fi[a] = 0.0;
+    // location block: L L^T
+    for (int a = 0; a < p; a++)
+      for (int b = 0; b < p; b++) {
+        double acc = 0.0;
+        for (int j = 0; j <= (a < b ? a : b); j++) acc += L[a * p + j] * L[b * p + j];
+        fi[a * k + b] = acc;
+      }
+    // cov = (L L^T)^-1 = L^-T L^-1
+    for (int a = 0; a < p * p; a++) Li[a] = 0.0;
+    for (int c = 0; c < p; c++) {
+      Li[c * p + c] = 1.0 / L[c * p + c];
+      for (int r = c + 1; r < p; r++) {
+        double acc = 0.0;
+        for (int j = c; j < r; j++) acc += L[r * p + j] * Li[j * p + c];
+        Li[r * p + c] = -acc / L[r * p + r];
+      }
+    }
+    for (int a = 0; a < p; a++)
+      for (int b = 0; b < p; b++) {
+        double acc = 0.0;
+        for (int j = (a > b ? a : b); j < p; j++) acc += Li[j * p + a] * Li[j * p + b];
+        cov[a * p + b] = acc;
+      }
+    // scale block: entries of L are coupled when they share a column
+    for (int c = 0; c < p; c++) {
+      const double lcc = L[c * p + c];
+      double sum = 0.0;  // (L^T cov)[c][c]
+      for (int m = c; m < p; m++) sum += L[m * p + c] * cov[m * p + c];
+      const int d = p + At(c, c);
+      fi[d * k + d] = lcc * lcc * cov[c * p + c] + sum * lcc;
+      for (int r = c + 1; r < p; r++) {
+        const int o = p + At(r, c);
+        fi[d * k + o] = cov[r * p + c] * lcc;
+        fi[o * k + d] = cov[r * p + c] * lcc;
+        for (int r2 = c + 1; r2 < p; r2++) fi[o * k + p + At(r2, c)] = cov[r2 * p + r];
+      }
+    }
+  }
+  int p_;
+};
+
+// How many target values a row formula reads.
+template <class Row>
+struct TargetWidth {
+  enum { kMax = 1 };
+};
+template <class M, int MaxP>
+struct TargetWidth<MvnLog<M, MaxP> > {
+  enum { kMax = MaxP };
+};
+
+// =============================================================================
 // The table of kernels: calls f(row) with the row form of `spec` and returns
 // true, or returns false when there is none. One table for the CPU and the GPU.
 // =============================================================================
@@ -927,6 +1058,8 @@ bool VisitRow(const KernelSpec& spec, F&& f) {
     return f(CategoricalLog<M>(static_cast<int>(spec.size))), true;
   if (d == "Beta") return f(BetaLog<M>()), true;
   if (d == "BetaBernoulli" && spec.size == 2) return f(BetaBernoulliLog<M>()), true;
+  if (d == "MVN" && spec.size >= 1 && spec.size <= 3) return f(MvnLog<M, 3>(static_cast<int>(spec.size))), true;
+  if (d == "MVN" && spec.size >= 4 && spec.size <= 5) return f(MvnLog<M, 5>(static_cast<int>(spec.size))), true;
   return false;
 }
 

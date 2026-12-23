@@ -30,7 +30,8 @@ class RowKernel final : public DistKernel {
  private:
   static rows::RowT At(const Targets& t, intp i) {
     rows::RowT r;
-    r.y = t.y != nullptr ? t.y[i] : 0.0;
+    r.yv = t.y != nullptr ? t.y + i * t.y_dim : nullptr;
+    r.y = t.y != nullptr ? *r.yv : 0.0;
     r.label = t.label != nullptr ? t.label[i] : 0;
     r.event = t.event != nullptr ? static_cast<int>(t.event[i]) : 1;
     return r;
