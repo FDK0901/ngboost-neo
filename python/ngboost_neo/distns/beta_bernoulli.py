@@ -50,3 +50,9 @@ BetaBernoulli = make_distribution(
 )
 
 BetaBernoulliLogScore = BetaBernoulli.scores[0]
+
+# Use the native kernel while it reproduces the generated code exactly.
+from ngboost_neo.distns import _generated  # noqa: E402  pylint: disable=wrong-import-position
+
+if _generated.kernel_matches(BetaBernoulli, "BetaBernoulli", 2, "label"):
+    BetaBernoulli._ngb_native = ("BetaBernoulli", 2, None)  # pylint: disable=protected-access

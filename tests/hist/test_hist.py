@@ -338,3 +338,47 @@ def test_other_configurations_keep_scores_on_the_host(device):
                                      device=device, **kw).fit(X, y)
         assert m._state().report["on_device"] is False
         assert m._state().report["device"].startswith(device.split(":")[0])
+
+
+# ---------------------------------------------------------------------------
+# MultivariateNormal: a native kernel that agrees with the Python class to
+# rounding, used in hist mode (the exact mode keeps the Python class).
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("p", [1, 2, 3, 5])
+def test_mvn_kernel_agrees_with_python_class(p):
+    from ngboost_neo import _core
+    from ngboost_neo.manifold import manifold
+
+    rng = np.random.RandomState(p)
+    n = 300
+    MVN = ND.MultivariateNormal(p)
+    k = MVN.n_params
+    params = np.ascontiguousarray(rng.randn(n, k) * 0.6)
+    Y = np.ascontiguousarray(rng.randn(n, p))
+    D = manifold(NS.LogScore, MVN)(params.T)
+    for what, want in (("score", D.score(Y)), ("d_score", D.d_score(Y)), ("metric", D.metric()),
+                       ("natural_grad", D.grad(Y, natural=True))):
+        got = np.asarray(_core.kernel_eval("MVN", "LogScore", False, p, 0.0, params, {"y": Y}, what))
+        np.testing.assert_allclose(got, np.asarray(want).reshape(got.shape), rtol=1e-8, atol=1e-10, err_msg=what)
+
+
+def test_mvn_hist_fit_runs_natively_and_matches_the_python_path(device):
+    rng = np.random.RandomState(0)
+    n = 4000
+    X = rng.randn(n, 6)
+    Y = np.column_stack([X[:, 0] + 0.5 * rng.randn(n), X[:, 1] - X[:, 0] + (0.3 + np.abs(X[:, 2])) * rng.randn(n)])
+    kw = dict(n_estimators=25, verbose=False, random_state=0, learning_rate=0.1, tree_method="hist", device=device)
+    native = ngboost_neo.NGBRegressor(Dist=ND.MultivariateNormal(2), **kw).fit(X, Y)
+    assert native._state().report["distribution"] is True
+
+    class Wrapped(ND.MultivariateNormal(2)):  # a subclass is evaluated by its Python methods
+        pass
+
+    python_path = ngboost_neo.NGBRegressor(Dist=Wrapped, **kw).fit(X, Y)
+    assert python_path._state().report["distribution"] is False
+    np.testing.assert_allclose(native.pred_param(X), python_path.pred_param(X), rtol=1e-6, atol=1e-8)
+    # and the exact mode keeps using the Python class, which is what matches the reference bit for bit
+    exact = ngboost_neo.NGBRegressor(Dist=ND.MultivariateNormal(2), n_estimators=3, verbose=False).fit(X, Y)
+    assert exact._state().report["distribution"] is False

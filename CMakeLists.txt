@@ -33,6 +33,8 @@ set(NGB_CORE_SOURCES
   src/dist/survival.cc
   src/dist/univariate.cc
   src/dist/categorical.cc
+  src/dist/factory.cc
+  src/dist/mvn.cc
   src/boost/native_manifold.cc
   src/boost/tree_learner.cc
   src/boost/booster.cc

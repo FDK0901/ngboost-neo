@@ -18,7 +18,7 @@ def _score_classes(dist):
 
 def register(dist):
     """Record the methods of `dist` (and of its score classes) as originals."""
-    if "_ngb_native" not in dist.__dict__:
+    if "_ngb_native" not in dist.__dict__ and "_ngb_fast" not in dist.__dict__:
         return dist
     record = {("dist", "__init__"): dist.__init__}
     for score_cls in _score_classes(dist):

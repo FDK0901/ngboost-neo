@@ -169,3 +169,23 @@ def test_distributed_rejects_python_callbacks_and_reports_lost_workers(device):
 
     with pytest.raises((RuntimeError, ValueError)):
         fit_distributed(uneven, split(X, y, None, 2, rng), np.array([0.0, 0.0]))
+
+
+def test_distributed_multivariate_normal_and_beta(device):
+    rng = np.random.RandomState(3)
+    n = 3000
+    X = rng.randn(n, 5)
+    Y = np.column_stack([X[:, 0] + 0.5 * rng.randn(n), X[:, 1] - X[:, 0] + 0.4 * rng.randn(n)])
+    kw = dict(n_estimators=15, verbose=False, random_state=0, learning_rate=0.1, tree_method="hist", device=device)
+    mvn = dict(Dist=ND.MultivariateNormal(2), **kw)
+    single = ngboost_neo.NGBRegressor(**dict(mvn, device="cpu")).fit(X, Y)
+    models = fit_distributed(lambda: ngboost_neo.NGBRegressor(**mvn), split(X, Y, None, 3, rng),
+                             np.asarray(single.init_params))
+    np.testing.assert_array_equal(models[0].pred_param(X), single.pred_param(X))
+
+    y = 1 / (1 + np.exp(-(X[:, 0] + 0.5 * rng.randn(n))))
+    beta = dict(Dist=ND.Beta, **kw)
+    single = ngboost_neo.NGBRegressor(**dict(beta, device="cpu")).fit(X, y)
+    models = fit_distributed(lambda: ngboost_neo.NGBRegressor(**beta), split(X, y, None, 2, rng),
+                             np.asarray(single.init_params))
+    np.testing.assert_array_equal(models[0].pred_param(X), single.pred_param(X))

@@ -46,16 +46,21 @@ def n_threads(n_jobs):
 # ---------------------------------------------------------------------------
 
 
-def kernel_spec(est):
+def kernel_spec(est, exact=True):
     """Describe the native kernel for est.Dist / est.Score, or return None.
 
     A kernel is used only for an unmodified built-in distribution class (the
     class object itself, not a subclass) and the stock LogScore / CRPScore.
+    Kernels tagged `_ngb_native` reproduce the Python class bit for bit; those
+    tagged `_ngb_fast` agree with it to rounding and are used only when the
+    caller does not need the bits (`exact=False`: histogram mode).
     """
     from ngboost_neo.scores import CRPScore, LogScore  # pylint: disable=import-outside-toplevel
 
     dist = est.Dist
     tag = dist.__dict__.get("_ngb_native")
+    if tag is None and not exact:
+        tag = dist.__dict__.get("_ngb_fast")
     if tag is None:
         return None
     if not _registry.unmodified(dist) or not _registry.manifold_is_standard(est):

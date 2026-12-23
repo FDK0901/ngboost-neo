@@ -156,6 +156,8 @@ def test_closed_form_factory_distributions_fit(data, name):
         ref = ngboost.NGBClassifier(Dist=RD.BetaBernoulli, **common).fit(X, y)
         neo = ngboost_neo.NGBClassifier(Dist=ND.BetaBernoulli, **common).fit(X, y)
     assert_models_identical(ref, neo, X)
+    # these run on the native kernels (transcribed from the factory's generated code)
+    assert _report(neo)["distribution"] is True
 
 
 @pytest.mark.parametrize("name", ["NegativeBinomial", "BetaBinomial", "LogitNormal"])

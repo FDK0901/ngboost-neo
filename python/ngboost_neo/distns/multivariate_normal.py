@@ -9,6 +9,7 @@ import warnings
 import numpy as np
 import scipy as sp
 
+from ngboost_neo import _registry
 from ngboost_neo.distns.distn import RegressionDistn
 from ngboost_neo.scores import LogScore
 
@@ -219,6 +220,8 @@ def MultivariateNormal(k):
         n_params = int(k * (k + 3) / 2)
         scores = [MVNLogScore]
         multi_output = True
+        # a native kernel that agrees to rounding: used by tree_method="hist" only
+        _ngb_fast = ("MVN", k, None)
 
         # pylint: disable=super-init-not-called
         def __init__(self, params):
@@ -347,4 +350,4 @@ def MultivariateNormal(k):
         def mean(self):
             return self.loc
 
-    return MVN
+    return _registry.register(MVN)

@@ -802,7 +802,11 @@ class NGBoost:
         degenerate = degenerate or n_rows < 1 or n_feats < 1
 
         # ---- distribution: native kernel or the Python classes ----
-        spec = None if (degenerate and collective is None) else _native.kernel_spec(self)
+        spec = (
+            None
+            if (degenerate and collective is None)
+            else _native.kernel_spec(self, exact=method == "exact")
+        )
         targets = val_targets = None
         if spec is not None:
             targets = _native.native_targets(self, spec, Y)

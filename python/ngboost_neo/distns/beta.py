@@ -25,3 +25,9 @@ Beta = make_distribution(
     scipy_kwarg_map={"a": _alpha, "b": _beta},
     name="Beta",
 )
+
+# Use the native kernel while it reproduces the generated code exactly.
+from ngboost_neo.distns import _generated  # noqa: E402  pylint: disable=wrong-import-position
+
+if _generated.kernel_matches(Beta, "Beta", 0, "unit"):
+    Beta._ngb_native = ("Beta", 0, None)  # pylint: disable=protected-access

@@ -50,6 +50,20 @@ presorted orders, 1 and 8 threads) against scikit-learn.
 
 `estimator._state().report` says what a fit ran natively.
 
+## Distributions built by the SymPy factory
+
+Beta and BetaBernoulli are defined in the reference by symbolic expressions that
+SymPy turns into NumPy code, so the order of operations is SymPy's choice. Their
+native kernels (`src/dist/factory.cc`) are transcriptions of the code SymPy
+1.14.0 generates. When the package is imported, each kernel is compared with
+its Python class on 512 probe points; the kernel is used only if score, gradient
+and metric agree bit for bit, and otherwise the Python class keeps doing the
+work. A different SymPy version can therefore make these two slower, never
+different.
+
+MultivariateNormal's reference code runs through batched BLAS calls; the exact
+mode leaves it to the Python class.
+
 ## Known gaps
 
 - A user-supplied base learner whose `predict` returns float32 (XGBoost's

@@ -29,7 +29,7 @@ machine does not have falls back to the CPU with a warning.
 
 ## What "bit for bit" covers
 
-Verified by `tests/parity` (570 tests) against the reference at commit `bfd2e22`
+Verified by `tests/parity` (576 tests) against the reference at commit `bfd2e22`
 with NumPy 2.5.5, SciPy 1.18.1 and scikit-learn 1.10.0, on macOS arm64 and on
 Linux x86-64 (two machines):
 
@@ -55,11 +55,14 @@ depends on.
 ## What runs where
 
 - The boosting loop, the tree builders and the scores of the distributions
-  listed above (except MultivariateNormal, Beta and BetaBernoulli) run in C++.
+  listed above run in C++. MultivariateNormal is the one exception in the
+  exact mode: there its Python class does the scoring (that is what matches
+  the reference bit for bit), while `hist` mode uses a native kernel that
+  agrees with it to rounding.
 - Anything user-supplied — another scikit-learn regressor as `Base`, a custom
   or SymPy-built distribution, a custom score, a loss monitor — is called back
-  from the same loop with the reference's semantics. MultivariateNormal, Beta
-  and BetaBernoulli currently take this path as well.
+  from the same loop with the reference's semantics. So are the four
+  distributions with a Monte Carlo metric.
 - On a GPU (`cuda`, `rocm`, `mlx`) the histograms of the trees are built on
   the device. For the default regressor (Normal with LogScore, all rows in
   every iteration, one process) on CUDA and ROCm the parameters, gradients,

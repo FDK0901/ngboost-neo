@@ -5,7 +5,7 @@ import warnings
 import numpy as np
 import pytest
 
-from ngboost.distns import (Bernoulli, Cauchy, Exponential, Gamma, HalfNormal, Laplace,
+from ngboost.distns import (Bernoulli, Beta, BetaBernoulli, Cauchy, Exponential, Gamma, HalfNormal, Laplace,
                             LogNormal, Normal, NormalFixedMean, NormalFixedVar, Poisson, T,
                             TFixedDf, TFixedDfFixedVar, Weibull, k_categorical)
 from ngboost.distns.cauchy import CauchyFixedVar
@@ -37,6 +37,8 @@ CASES = [
     ("Poisson", Poisson, "Poisson", 0, 0.0, False, (LogScore,), "count"),
     ("LogNormal", LogNormal, "LogNormal", 0, 0.0, True, (LogScore, CRPScore), "survival"),
     ("Exponential", Exponential, "Exponential", 0, 0.0, True, (LogScore, CRPScore), "survival"),
+    ("Beta", Beta, "Beta", 0, 0.0, False, (LogScore,), "unit"),
+    ("BetaBernoulli", BetaBernoulli, "BetaBernoulli", 2, 0.0, False, (LogScore,), "class"),
     ("Bernoulli", Bernoulli, "Categorical", 2, 0.0, False, (LogScore,), "class"),
     ("Categorical3", k_categorical(3), "Categorical", 3, 0.0, False, (LogScore,), "class"),
     ("Categorical7", k_categorical(7), "Categorical", 7, 0.0, False, (LogScore,), "class"),
@@ -68,6 +70,8 @@ def make_targets(kind, regime, rng, n_classes=0):
         return y, {"label": y.astype(np.int64)}, None
     if kind == "real":
         y = rng.randn(N) * (3.0 if regime != "typical" else 1.0)
+    elif kind == "unit":
+        y = rng.rand(N)
     elif kind == "positive":
         y = np.exp(rng.randn(N))
     elif kind == "count":
