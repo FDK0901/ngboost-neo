@@ -38,6 +38,9 @@ SciPy 1.18.1 and xsf — https://scipy.org — BSD 3-Clause
   _continuous_distns.py.
 
 XGBoost — https://github.com/dmlc/xgboost — Apache License 2.0
-  No code is copied. The device parameter, the histogram tree method, the
-  integer (fixed-point) histograms on GPU and the one-worker-per-device
-  distributed layout follow its design.
+  Copyright (c) 2014-2026, XGBoost Contributors.
+  third_party/xgboost_collective/ is a modified copy of XGBoost's collective
+  communication layer (its README lists the changes). The device parameter, the
+  histogram tree method, the integer (fixed-point) histograms on GPU and the
+  one-worker-per-device distributed layout follow XGBoost's design; their code
+  is our own.

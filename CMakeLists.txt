@@ -24,7 +24,6 @@ set(NGB_FP_FLAGS -ffp-contract=off -fno-fast-math)
 set(NGB_CORE_SOURCES
   src/core/parallel.cc
   src/core/device.cc
-  src/collective/communicator.cc
   src/rng/mt19937.cc
   src/numerics/lapack.cc
   src/numerics/npmath.cc
@@ -46,6 +45,18 @@ find_package(Threads REQUIRED)
 add_library(ngbcore STATIC ${NGB_CORE_SOURCES})
 target_link_libraries(ngbcore PUBLIC Threads::Threads)
 
+# Vendored collective layer of XGBoost. The namespace is renamed so that it can
+# share a process with the real library.
+if(NOT WIN32)
+  file(GLOB NGB_XGB_COLL CONFIGURE_DEPENDS third_party/xgboost_collective/src/collective/*.cc)
+  add_library(ngbcollective OBJECT ${NGB_XGB_COLL} src/collective/communicator.cc)
+  target_include_directories(ngbcollective PRIVATE third_party/xgboost_collective/include
+                             third_party/xgboost_collective/src src include)
+  target_compile_definitions(ngbcollective PRIVATE xgboost=ngb_xgboost)
+  target_compile_options(ngbcollective PRIVATE -w -fvisibility=hidden)
+  set_target_properties(ngbcollective PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif()
+
 # Vendored upstream numerical code (SciPy's xsf). It has to be compiled the way
 # the SciPy wheels compile it: with multiply-adds contracted on arm64 (checked
 # against the macOS and the Linux aarch64 wheels), and without on x86-64, whose
@@ -59,6 +70,11 @@ else()
 endif()
 target_compile_options(ngbspecial PRIVATE -w)
 target_sources(ngbcore PRIVATE $<TARGET_OBJECTS:ngbspecial>)
+if(NOT WIN32)
+  target_sources(ngbcore PRIVATE $<TARGET_OBJECTS:ngbcollective>)
+else()
+  target_sources(ngbcore PRIVATE src/collective/communicator.cc)
+endif()
 target_include_directories(ngbcore PUBLIC include src)
 target_compile_options(ngbcore PRIVATE ${NGB_FP_FLAGS} -Wall -Wextra)
 if(APPLE)
