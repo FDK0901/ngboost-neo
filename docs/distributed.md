@@ -25,13 +25,15 @@ cluster of worker processes, and across two machines with different GPUs.
 
 ```python
 from dask.distributed import Client
-from ngboost_neo.dask import DaskNGBRegressor, DaskNGBClassifier
+from ngboost_neo.dask import DaskNGBRegressor, DaskNGBClassifier, DaskNGBSurvival
 
 client = Client("tcp://scheduler:8786")
 model = DaskNGBRegressor(device="gpu", n_estimators=500)
 model.client = client          # optional; defaults to the current client
 model.fit(dX, dy, sample_weight=dw, X_val=dXv, Y_val=dyv)
 model.predict(dX)              # dask in, dask out; NumPy in, NumPy out
+
+DaskNGBSurvival().fit(dX, dT, dE, X_val=dXv, T_val=dTv, E_val=dEv)
 ```
 
 The hub runs in the scheduler process and listens on a free TCP port; workers
@@ -51,12 +53,14 @@ dask worker tcp://<ip>:8786 --nworkers 1 --nthreads 4
 python tools/lan_dask_test.py tcp://<ip>:8786
 ```
 
+Workers of a distributed fit build their histograms on their device and
+compute scores on their CPU, whatever the device, so the model is the same for
+any mix of devices.
+
 ## What is not supported
 
 - Python callbacks (custom distributions or scores, other base learners, loss
   monitors) and `tree_method="exact"`: a clear error is raised.
-- `NGBSurvival` has no Dask class yet (the core supports censored scores in
-  distributed fits; only the front end is missing).
 - The hub is a single point through which all sums pass, and a failed worker
   ends the fit with an error; there is no recovery.
 - Windows.

@@ -12,7 +12,7 @@ from sklearn.linear_model import Ridge  # noqa: E402
 
 import ngboost_neo  # noqa: E402
 import ngboost_neo.distns as ND  # noqa: E402
-from ngboost_neo.dask import DaskNGBClassifier, DaskNGBRegressor  # noqa: E402
+from ngboost_neo.dask import DaskNGBClassifier, DaskNGBRegressor, DaskNGBSurvival  # noqa: E402
 
 from parity_utils import tree_state  # noqa: E402
 
@@ -54,7 +54,7 @@ def test_dask_regressor_equals_single_process_hist(client, device):
     from sklearn.utils import check_random_state
 
     seed = int(check_random_state(5).randint(np.iinfo(np.int32).max))
-    single = ngboost_neo.NGBRegressor(**dict(kw, random_state=seed, tree_method="hist")).fit(X, y, sample_weight=w)
+    single = ngboost_neo.NGBRegressor(**dict(kw, random_state=seed, tree_method="hist", device="cpu")).fit(X, y, sample_weight=w)
     assert trees_of(model) == trees_of(single)
     assert model.scalings == single.scalings
     np.testing.assert_array_equal(model.pred_param(X), single.pred_param(X))
@@ -95,3 +95,29 @@ def test_dask_rejects_what_cannot_run_distributed(client, device):
     ok.client = client
     ok.fit(da.from_array(X, chunks=(300, -1)), da.from_array(y, chunks=300))
     assert len(ok.base_models) == 3
+
+
+def test_dask_survival_equals_single_process_hist(client, device):
+    from sklearn.utils import check_random_state
+
+    X, y = data(n=6000, seed=6)
+    X = np.nan_to_num(X)  # NGBSurvival does not accept missing values
+    T = np.exp(y / 4)
+    E = np.random.RandomState(2).rand(len(T)) > 0.3
+    Xv, yv = data(n=1200, seed=7)
+    Xv = np.nan_to_num(Xv)
+    Tv, Ev = np.exp(yv / 4), np.random.RandomState(3).rand(1200) > 0.3
+    kw = dict(Dist=ND.LogNormal, n_estimators=20, verbose=False, random_state=11, learning_rate=0.1, device=device)
+    model = DaskNGBSurvival(**kw)
+    model.client = client
+    model.fit(da.from_array(X, chunks=(1000, -1)), da.from_array(T, chunks=1000), da.from_array(E, chunks=1000),
+              X_val=da.from_array(Xv, chunks=(400, -1)), T_val=da.from_array(Tv, chunks=400),
+              E_val=da.from_array(Ev, chunks=400))
+    seed = int(check_random_state(11).randint(np.iinfo(np.int32).max))
+    single = ngboost_neo.NGBSurvival(**dict(kw, random_state=seed, tree_method="hist", device="cpu")).fit(
+        X, T, E, X_val=Xv, T_val=Tv, E_val=Ev)
+    assert trees_of(model) == trees_of(single)
+    assert model.scalings == single.scalings
+    np.testing.assert_array_equal(model.pred_param(X), single.pred_param(X))
+    np.testing.assert_allclose(model.evals_result["val"]["LOGSCORE"], single.evals_result["val"]["LOGSCORE"], rtol=1e-10)
+    assert abs(model.score(Xv, Tv, Ev) - single.score(Xv, Tv, Ev)) < 1e-12

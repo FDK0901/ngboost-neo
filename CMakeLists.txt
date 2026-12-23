@@ -89,6 +89,8 @@ if(NGB_USE_CUDA)
   target_include_directories(ngbgpu PRIVATE include src)
   target_compile_definitions(ngbgpu PRIVATE NGB_USE_CUDA)
   set_target_properties(ngbgpu PROPERTIES CUDA_STANDARD 17 POSITION_INDEPENDENT_CODE ON)
+  # No fused multiply-adds on the device either: the device follows the host's arithmetic.
+  target_compile_options(ngbgpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)
   target_sources(ngbcore PRIVATE $<TARGET_OBJECTS:ngbgpu>)
   target_compile_definitions(ngbcore PUBLIC NGB_USE_CUDA)
   find_package(CUDAToolkit REQUIRED)
@@ -109,7 +111,7 @@ if(NGB_USE_HIP)
   set(NGB_HIP_OBJECT ${CMAKE_CURRENT_BINARY_DIR}/gpu_hist_hip.o)
   add_custom_command(
     OUTPUT ${NGB_HIP_OBJECT}
-    COMMAND ${NGB_HIPCC} -c -O2 -fPIC -std=c++17 -DNGB_USE_HIP
+    COMMAND ${NGB_HIPCC} -c -O2 -fPIC -std=c++17 -ffp-contract=off -DNGB_USE_HIP
             -I${CMAKE_SOURCE_DIR}/include -I${CMAKE_SOURCE_DIR}/src
             -x hip ${CMAKE_SOURCE_DIR}/src/backend/gpu/gpu_hist.cu -o ${NGB_HIP_OBJECT}
     DEPENDS src/backend/gpu/gpu_hist.cu src/backend/gpu/gpu_compat.h src/tree/hist/hist_device.h

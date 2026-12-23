@@ -31,41 +31,56 @@ These are measurements on three particular machines, not promises.
 
 | n | p | exact 1 thread | exact all threads | hist cpu | hist cuda |
 |---|---|---|---|---|---|
-| 10,000 | 10 | 0.34 | 0.16 | 0.03 | 0.04 |
-| 10,000 | 100 | 2.43 | 0.62 | 0.08 | 0.11 |
-| 100,000 | 10 | 6.56 | 2.38 | 0.20 | 0.19 |
-| 100,000 | 100 | 59.75 | 20.85 | 0.58 | 0.54 |
-| 1,000,000 | 10 | not run | not run | 2.10 | 2.01 |
-| 1,000,000 | 100 | not run | not run | 6.16 | 5.66 |
+| 10,000 | 10 | 0.34 | 0.16 | 0.03 | 0.02 |
+| 10,000 | 100 | 2.43 | 0.62 | 0.08 | 0.09 |
+| 100,000 | 10 | 6.56 | 2.38 | 0.19 | 0.07 |
+| 100,000 | 100 | 59.75 | 20.85 | 0.58 | 0.43 |
+| 1,000,000 | 10 | not run | not run | 2.09 | 0.60 |
+| 1,000,000 | 100 | not run | not run | 6.56 | 3.92 |
+
+From 100,000 rows up the GPU is 1.3 to 3.5 times faster than the 8 CPU threads.
 
 ## Intel i9-9880H (16 threads) with a Radeon RX 5500M, Linux, ROCm 6.4
 
-The load average of this (shared) laptop was 3.4 when the run started. The
-larger `exact` runs were left out here to keep the run short.
+The laptop is shared and was running other jobs (load average 5 to 12 during
+the runs), so these numbers are noisy.
 
 | n | p | exact 1 thread | exact all threads | hist cpu | hist rocm |
 |---|---|---|---|---|---|
-| 10,000 | 10 | 0.34 | 0.45 | 0.03 | 0.08 |
+| 10,000 | 10 | 0.34 | 0.45 | 0.03 | 0.09 |
 | 10,000 | 100 | 3.16 | 0.40 | 0.07 | 0.15 |
-| 100,000 | 10 | not run | not run | 0.17 | 0.23 |
-| 100,000 | 100 | not run | not run | 0.40 | 0.67 |
-| 1,000,000 | 10 | not run | not run | 1.94 | 2.35 |
-| 1,000,000 | 100 | not run | not run | 7.64 | 11.29 |
+| 100,000 | 10 | not run | not run | 0.16 | 0.21 |
+| 100,000 | 100 | not run | not run | 0.43 | 0.76 |
+| 1,000,000 | 10 | not run | not run | 2.09 | 3.10 |
+| 1,000,000 | 100 | not run | not run | 8.43 | 13.85 |
+
+On this GPU the device run is 1.3 to 1.8 times slower than the 16 CPU threads.
+Each device operation (a kernel launch or a small transfer) costs a few
+milliseconds here, and a tree needs some fifty of them; the kernels themselves
+are the ones that run fast on the NVIDIA card.
 
 ## Reading the GPU columns
 
-On a GPU only the histograms of the trees are built on the device. Scoring,
-gradients, the line search and the row routing still run on the CPU, and the
-fixed-point targets are sent to the device for every tree. On the first Linux
-machine the phases of a 1,000,000 × 50 fit (20 iterations) were: trees 2.6 s on
-the CPU against 2.1 s on the GPU, out of 6 s in total. So with these small GPUs the device does not buy much: the GTX 1650 Super is
-up to 8 % faster than its machine's 8 CPU threads from 100,000 rows up, the
-Radeon RX 5500M is 20 to 50 % slower than 16 CPU threads, and the Apple GPU is
-10 to 60 % slower than 18 CPU threads. Moving the remaining phases onto the
-device is what would make a GPU clearly faster; that has not been done.
+What runs on the device depends on the configuration:
 
-What the GPU backends do guarantee is the result: the model built on CUDA, ROCm
-or MLX is byte-identical to the CPU `hist` model (tested on each device).
+- **Normal with LogScore** (the default regressor), all rows in every
+  iteration, one process, on CUDA or ROCm: the parameters of every row, their
+  gradients, the line search, the update and the histograms all stay on the
+  device; the host only chooses the splits. On the first Linux machine a
+  1,000,000 x 50 fit of 20 iterations took 3.2 s on the GPU against 6.3 s on
+  the CPU (trees 1.4 s against 2.7 s, line search 0.12 s against 1.45 s,
+  gradients 0.02 s against 0.45 s).
+- **Everything else** (other distributions or scores, `minibatch_frac` below 1,
+  distributed fits, and MLX, which has no 64-bit floats on the device): only
+  the histograms are built on the device, and scores, gradients and the line
+  search run on the CPU. Then the GPU is close to the CPU in speed: the Apple
+  GPU is 10 to 60 % slower than 18 CPU threads in the table above.
+
+What the result is: with scores on the host, the model built on CUDA, ROCm or
+MLX is byte-identical to the CPU `hist` model. With scores on the device it
+has the same trees and step sizes in the tests and parameters equal to within
+1e-9 (the device's `exp` and `log` differ from the host's in the last bit); a
+fit on a given device is reproducible byte for byte.
 
 ## Distributed
 

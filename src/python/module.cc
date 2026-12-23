@@ -530,8 +530,8 @@ NB_MODULE(_core, m) {
         std::unique_ptr<ngb::Manifold> manifold;
         TargetArrays train_targets, val_targets;
         std::string mkind = Get<std::string>(manifold_spec, "kind");
+        ngb::KernelSpec ks;
         if (mkind == "native") {
-          ngb::KernelSpec ks;
           ks.dist = Get<std::string>(manifold_spec, "dist");
           ks.score = Get<std::string>(manifold_spec, "score");
           ks.censored = GetOr<bool>(manifold_spec, "censored", false);
@@ -560,6 +560,7 @@ NB_MODULE(_core, m) {
         std::vector<std::unique_ptr<ngb::BaseLearner>> owned;
         std::vector<ngb::BaseLearner*> learners;
         std::shared_ptr<ngb::HistContext> hist_context;
+        std::vector<ngb::ExactTreeSpec> hist_specs;
         intp idx = 0;
         for (nb::handle h : learner_specs) {
           nb::dict d = nb::cast<nb::dict>(h);
@@ -596,6 +597,7 @@ NB_MODULE(_core, m) {
               }
             }
             owned.push_back(std::make_unique<ngb::HistTreeLearner>(TreeSpecFromDict(d), hist_context));
+            hist_specs.push_back(TreeSpecFromDict(d));
           } else {
             owned.push_back(std::make_unique<PyLearner>(&bridge, idx, Get<bool>(d, "needs_seed")));
           }
@@ -647,10 +649,32 @@ NB_MODULE(_core, m) {
         const double* vw = val_weight.has_value() ? val_weight->data() : nullptr;
         size_t first = pm.model.iterations.size();
         ngb::FitOutput out;
+        bool on_device = false;
+        // Everything per-row can stay on the device when the device has a
+        // trainer for this distribution, every tree is a histogram tree, all
+        // rows take part in every iteration and nothing calls back into Python.
+        const bool device_candidate =
+            hist_context && c.comm == nullptr && c.minibatch_frac == 1.0 && mkind == "native" &&
+            !ks.censored && static_cast<intp>(hist_specs.size()) == k && train_monitor.is_none() &&
+            val_monitor.is_none() && train_targets.y.has_value() && train.n > 0;
         {
           nb::gil_scoped_release release;
-          out = ngb::FitLoop(&pm.model, c, manifold.get(), learners, train_ref, w,
-                             val != nullptr ? &val_ref : nullptr, vw, &rng, hooks, row_rng.get());
+          std::unique_ptr<ngb::DeviceTrainer> trainer;
+          if (device_candidate) {
+            ngb::PoolScope pool(c.n_threads);
+            std::vector<double> start(static_cast<size_t>(train.n * k));
+            ngb::PredParam(pm.model, c.learning_rate, train_ref, 0, c.n_threads, start.data());
+            trainer = hist_context->device->NewTrainer(ks.dist, ks.score, train.n, train_targets.y->data(), w,
+                                                       start.data());
+          }
+          if (trainer) {
+            on_device = true;
+            out = ngb::FitLoopOnDevice(&pm.model, c, hist_context.get(), trainer.get(), hist_specs, train_ref, w,
+                                       manifold.get(), val != nullptr ? &val_ref : nullptr, vw, &rng, hooks);
+          } else {
+            out = ngb::FitLoop(&pm.model, c, manifold.get(), learners, train_ref, w,
+                               val != nullptr ? &val_ref : nullptr, vw, &rng, hooks, row_rng.get());
+          }
           comm.reset();  // leave the session cleanly before returning to Python
         }
         nb::dict r;
@@ -662,6 +686,7 @@ NB_MODULE(_core, m) {
         r["has_best"] = out.has_best;
         r["best_val_loss_itr"] = out.best_val_loss_itr;
         r["first_new_iteration"] = first;
+        r["on_device"] = on_device;
         nb::dict timing;
         timing["setup"] = out.t_setup;
         timing["loss"] = out.t_loss;

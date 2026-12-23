@@ -1,5 +1,6 @@
 """Distributed fits: several workers, each holding a share of the rows, joined
-by the collective layer. Here the workers are threads of this process talking
+by the collective layer. Workers on any device must build the model a single
+CPU process builds with tree_method="hist". Here the workers are threads of this process talking
 to a local hub over TCP, exactly as worker processes would."""
 import threading
 import warnings
@@ -86,7 +87,7 @@ def test_distributed_equals_single_process(device, n_workers, weighted):
     w = rng.rand(len(y)) + 0.1 if weighted else None
     kw = dict(n_estimators=30, verbose=False, random_state=3, learning_rate=0.1, tree_method="hist",
               device=device, col_sample=0.75, Base=DecisionTreeRegressor(max_depth=4, min_samples_leaf=20))
-    single = ngboost_neo.NGBRegressor(**kw).fit(X, y, sample_weight=w)
+    single = ngboost_neo.NGBRegressor(**dict(kw, device="cpu")).fit(X, y, sample_weight=w)
     models = fit_distributed(lambda: ngboost_neo.NGBRegressor(**kw), split(X, y, w, n_workers, rng),
                              np.asarray(single.init_params))
     # every worker holds the same model ...
@@ -115,7 +116,7 @@ def test_distributed_validation_early_stopping_and_row_subsampling(device):
     rng = np.random.RandomState(0)
     kw = dict(n_estimators=300, verbose=False, random_state=1, learning_rate=0.2, tree_method="hist",
               device=device, minibatch_frac=0.5, early_stopping_rounds=8)
-    init = np.asarray(ngboost_neo.NGBRegressor(n_estimators=1, verbose=False).fit(X, y).init_params)
+    init = np.asarray(ngboost_neo.NGBRegressor(n_estimators=1, verbose=False).fit(X, y).init_params)  # CPU
     models = fit_distributed(lambda: ngboost_neo.NGBRegressor(**kw), split(X, y, None, 3, rng), init,
                              val_shards=split(Xv, yv, None, 3, rng))
     m = models[0]
@@ -124,7 +125,7 @@ def test_distributed_validation_early_stopping_and_row_subsampling(device):
         assert trees_of(other) == trees_of(m)
         assert other.evals_result["val"]["LOGSCORE"] == m.evals_result["val"]["LOGSCORE"]
     nll = float(-m.pred_dist(Xv).logpdf(yv).mean())
-    single = ngboost_neo.NGBRegressor(**kw).fit(X, y, X_val=Xv, Y_val=yv)
+    single = ngboost_neo.NGBRegressor(**dict(kw, device="cpu")).fit(X, y, X_val=Xv, Y_val=yv)
     nll_single = float(-single.pred_dist(Xv).logpdf(yv).mean())
     assert abs(nll - nll_single) < 0.05, (nll, nll_single)
 
@@ -134,14 +135,14 @@ def test_distributed_classification_and_survival(device):
     rng = np.random.RandomState(0)
     labels = np.digitize(y, np.quantile(y, [0.33, 0.66]))
     kw = dict(n_estimators=20, verbose=False, random_state=0, tree_method="hist", device=device)
-    single = ngboost_neo.NGBClassifier(Dist=ND.k_categorical(3), **kw).fit(X, labels)
+    single = ngboost_neo.NGBClassifier(Dist=ND.k_categorical(3), **dict(kw, device="cpu")).fit(X, labels)
     models = fit_distributed(lambda: ngboost_neo.NGBClassifier(Dist=ND.k_categorical(3), **kw),
                              split(X, labels, None, 3, rng), np.asarray(single.init_params))
     np.testing.assert_allclose(models[0].predict_proba(X), single.predict_proba(X), rtol=1e-9, atol=1e-12)
 
     T = np.exp(y / 4)
     lognormal = dict(Dist=ND.LogNormal, **kw)
-    single = ngboost_neo.NGBRegressor(**lognormal).fit(X, T)
+    single = ngboost_neo.NGBRegressor(**dict(lognormal, device="cpu")).fit(X, T)
     models = fit_distributed(lambda: ngboost_neo.NGBRegressor(**lognormal), split(X, T, None, 2, rng),
                              np.asarray(single.init_params))
     np.testing.assert_allclose(models[0].pred_param(X), single.pred_param(X), rtol=1e-9, atol=1e-12)

@@ -55,6 +55,44 @@ class HistSession {
   // The host has moved the rows of these nodes to their children; a device
   // that tracks rows itself does the same.
   virtual void ApplySplits(const HistSplit* splits, intp n_splits) = 0;
+
+  // ---- sessions whose targets already live on the device (DeviceTrainer) ----
+  // The host then never touches per-row data: the session quantises the
+  // targets itself and reports the totals the host needs.
+  virtual bool device_targets() const { return false; }
+  virtual bool device_weighted() const { return false; }
+  // Largest |weight * target|, |weight| and |weight * target^2| over the rows.
+  virtual void MaxAbs(double*, double*, double*) {}
+  // Quantises with these binary exponents; every row starts in node 0.
+  // Returns the totals over rows with non-zero weight.
+  struct Totals {
+    std::int64_t qg = 0, qw = 0, cnt = 0, q2 = 0;  // q2: quantised weight * target^2
+  };
+  virtual Totals Quantise(int, int, int) { return {}; }
+  // ApplySplits, then the quantised sum of weight * target^2 of each new node
+  // (node first_child + c for c in [0, n_children)).
+  virtual void ApplySplitsSumSquares(const HistSplit*, intp, std::int32_t, intp, std::int64_t*) {}
+};
+
+// Keeps the parameters of every row, their gradients and the line search on a
+// device, so that a boosting iteration needs no per-row work on the host.
+class DeviceTrainer {
+ public:
+  virtual ~DeviceTrainer() = default;
+  virtual intp n_params() const = 0;
+  // Weighted mean score at (parameters - scale * projection); scale == 0 is the
+  // score at the current parameters.
+  virtual double TotalScore(double scale) = 0;
+  // Gradients (natural or plain) at the current parameters. False if any is not finite.
+  virtual bool Gradients(bool natural) = 0;
+  // A session whose targets are gradient column j.
+  virtual std::unique_ptr<HistSession> TreeSession(intp j) = 0;
+  // projection[:, j] = node_values[node of the row], after the tree of that session.
+  virtual void SetProjection(intp j, const double* node_values, intp n_nodes) = 0;
+  // Mean over rows of the Euclidean norm of the gradient rows (0) or projection rows (1).
+  virtual double MeanRowNorm(int which) = 0;
+  // parameters -= step * projection
+  virtual void Step(double step) = 0;
 };
 
 // A device holding the binned training data.
@@ -69,6 +107,14 @@ class HistDevice {
   virtual void SetBatch(std::uint64_t batch_id, const intp* rows, intp n_rows, const intp* cols,
                         intp n_cols) = 0;
   virtual std::unique_ptr<HistSession> NewSession(int n_threads) = 0;
+  // A trainer for this distribution and score over all rows of the data (y, w
+  // and the n x K parameters are copied to the device), or null when the
+  // device cannot run it: the caller then keeps those steps on the host.
+  virtual std::unique_ptr<DeviceTrainer> NewTrainer(const std::string& /*dist*/, const std::string& /*score*/,
+                                                    intp /*n*/, const double* /*y*/, const double* /*w*/,
+                                                    const double* /*params*/) {
+    return nullptr;
+  }
 };
 
 // The CPU device.

@@ -76,7 +76,24 @@ class HistBuilder {
         w_(w),
         params_(params),
         n_threads_(std::max(1, n_threads)),
-        comm_(comm) {}
+        comm_(comm),
+        weighted_(w != nullptr) {}
+
+  // Targets on the device: `session` does all per-row work.
+  HistBuilder(const BinnedMatrix& binned, HistSession* session, intp n_rows, const intp* cols, intp n_cols,
+              const HistTreeParams& params, int n_threads)
+      : binned_(binned),
+        device_(nullptr),
+        n_(n_rows),
+        cols_(cols),
+        n_cols_(n_cols),
+        g_(nullptr),
+        w_(nullptr),
+        params_(params),
+        n_threads_(std::max(1, n_threads)),
+        comm_(nullptr),
+        weighted_(session->device_weighted()),
+        external_(session) {}
 
   Tree Build(const intp* rows, std::vector<std::int32_t>* leaf_of);
 
@@ -84,7 +101,7 @@ class HistBuilder {
   double Wd(intp i) const { return w_ == nullptr ? 1.0 : w_[i]; }
   double G(const NodeStats& s) const { return static_cast<double>(s.qg) * inv_scale_g_; }
   double Wt(const NodeStats& s) const {
-    return w_ == nullptr ? static_cast<double>(s.cnt) : static_cast<double>(s.qw) * inv_scale_w_;
+    return weighted_ ? static_cast<double>(s.qw) * inv_scale_w_ : static_cast<double>(s.cnt);
   }
   double Impurity(const NodeStats& s) const {
     const double wt = Wt(s);
@@ -120,7 +137,7 @@ class HistBuilder {
   }
 
   Candidate BestSplit(const LevelNode& node, const HistInts& hist, size_t base) const {
-    const bool weighted = w_ != nullptr;
+    const bool weighted = weighted_;
     const double Gt = G(node.s), Wtot = Wt(node.s);
     const std::int64_t C = node.s.cnt;
     const std::int64_t msl = params_.min_samples_leaf;
@@ -188,39 +205,59 @@ class HistBuilder {
   HistTreeParams params_;
   int n_threads_;
   Communicator* comm_;
-  double inv_scale_g_ = 1.0, inv_scale_w_ = 1.0;
+  bool weighted_;
+  HistSession* external_ = nullptr;
+  double inv_scale_g_ = 1.0, inv_scale_w_ = 1.0, inv_scale_2_ = 1.0;
 };
 
 Tree HistBuilder::Build(const intp* rows, std::vector<std::int32_t>* leaf_of) {
   Tree tree;
   tree.n_features = n_cols_;
-  const bool weighted = w_ != nullptr;
+  const bool weighted = weighted_;
+  const bool on_device = external_ != nullptr;
 
-  // ---- quantise the targets (and weights) and total the root ----
-  double max_wg = 0.0, max_w = 0.0;
-  for (intp i = 0; i < n_; i++) {
-    const double w = Wd(i);
-    const double a = std::fabs(w * g_[i]);
-    if (a > max_wg) max_wg = a;
-    if (std::fabs(w) > max_w) max_w = std::fabs(w);
-  }
-  // One scale for all workers: the largest magnitude and the row count overall.
-  std::int64_t n_all = n_;
-  if (comm_ != nullptr) {
-    double mx[2] = {max_wg, max_w};
-    comm_->MaxF64(mx, 2);
-    max_wg = mx[0];
-    max_w = mx[1];
-    comm_->SumI64(&n_all, 1);
-  }
-  const int eg = QuantExponent(max_wg, n_all);
-  const int ew = QuantExponent(max_w, n_all);
-  inv_scale_g_ = std::ldexp(1.0, -eg);
-  inv_scale_w_ = std::ldexp(1.0, -ew);
-  std::vector<std::int64_t> qg(static_cast<size_t>(n_)), qw;
-  if (weighted) qw.resize(static_cast<size_t>(n_));
   NodeStats root;
-  {
+  std::vector<std::int32_t> node_of;
+  std::unique_ptr<HistSession> owned;
+  HistSession* session = external_;
+  std::vector<std::int64_t> qg, qw;
+  if (on_device) {
+    // ---- the device quantises its own targets and reports the totals ----
+    double max_wg = 0.0, max_w = 0.0, max_2 = 0.0;
+    session->MaxAbs(&max_wg, &max_w, &max_2);
+    const int eg = QuantExponent(max_wg, n_), ew = QuantExponent(max_w, n_), e2 = QuantExponent(max_2, n_);
+    inv_scale_g_ = std::ldexp(1.0, -eg);
+    inv_scale_w_ = std::ldexp(1.0, -ew);
+    inv_scale_2_ = std::ldexp(1.0, -e2);
+    HistSession::Totals t = session->Quantise(eg, ew, e2);
+    root.qg = t.qg;
+    root.qw = t.qw;
+    root.cnt = t.cnt;
+    root.sum_g2 = static_cast<double>(t.q2) * inv_scale_2_;
+  } else {
+    // ---- quantise the targets (and weights) and total the root ----
+    double max_wg = 0.0, max_w = 0.0;
+    for (intp i = 0; i < n_; i++) {
+      const double w = Wd(i);
+      const double a = std::fabs(w * g_[i]);
+      if (a > max_wg) max_wg = a;
+      if (std::fabs(w) > max_w) max_w = std::fabs(w);
+    }
+    // One scale for all workers: the largest magnitude and the row count overall.
+    std::int64_t n_all = n_;
+    if (comm_ != nullptr) {
+      double mx[2] = {max_wg, max_w};
+      comm_->MaxF64(mx, 2);
+      max_wg = mx[0];
+      max_w = mx[1];
+      comm_->SumI64(&n_all, 1);
+    }
+    const int eg = QuantExponent(max_wg, n_all);
+    const int ew = QuantExponent(max_w, n_all);
+    inv_scale_g_ = std::ldexp(1.0, -eg);
+    inv_scale_w_ = std::ldexp(1.0, -ew);
+    qg.resize(static_cast<size_t>(n_));
+    if (weighted) qw.resize(static_cast<size_t>(n_));
     const intp n_blocks = (n_ + kSumBlock - 1) / kSumBlock;
     std::vector<NodeStats> part(static_cast<size_t>(std::max<intp>(n_blocks, 1)));
     ParallelFor(n_blocks, n_threads_, 1, [&](intp bb, intp be) {
@@ -251,20 +288,19 @@ Tree HistBuilder::Build(const intp* rows, std::vector<std::int32_t>* leaf_of) {
       root.cnt += s.cnt;
       root.sum_g2 += s.sum_g2;
     }
+    if (comm_ != nullptr) {
+      std::int64_t r[3] = {root.qg, root.qw, root.cnt};
+      comm_->SumI64(r, 3);
+      root.qg = r[0];
+      root.qw = r[1];
+      root.cnt = r[2];
+      comm_->SumF64(&root.sum_g2, 1);
+    }
+    node_of.assign(static_cast<size_t>(n_), 0);
+    owned = device_->NewSession(n_threads_);
+    session = owned.get();
+    session->Begin(qg.data(), weighted ? qw.data() : nullptr, node_of.data());
   }
-
-  if (comm_ != nullptr) {
-    std::int64_t r[3] = {root.qg, root.qw, root.cnt};
-    comm_->SumI64(r, 3);
-    root.qg = r[0];
-    root.qw = r[1];
-    root.cnt = r[2];
-    comm_->SumF64(&root.sum_g2, 1);
-  }
-
-  std::vector<std::int32_t> node_of(static_cast<size_t>(n_), 0);
-  std::unique_ptr<HistSession> session = device_->NewSession(n_threads_);
-  session->Begin(qg.data(), weighted ? qw.data() : nullptr, node_of.data());
 
   std::vector<LevelNode> level(1);
   level[0].tree_id = AddNode(&tree, root);
@@ -403,37 +439,45 @@ Tree HistBuilder::Build(const intp* rows, std::vector<std::int32_t>* leaf_of) {
       sp.missing_left = nd.missing_left ? 1 : 0;
       splits.push_back(sp);
     }
-    const intp n_blocks = (n_ + kSumBlock - 1) / kSumBlock;
-    std::vector<double> part(static_cast<size_t>(n_blocks * n_next), 0.0);
-    ParallelFor(n_blocks, n_threads_, 1, [&](intp bb, intp be) {
-      for (intp blk = bb; blk < be; blk++) {
-        double* acc = part.data() + blk * n_next;
-        const intp e = std::min(n_, (blk + 1) * kSumBlock);
-        for (intp i = blk * kSumBlock; i < e; i++) {
-          const intp a = level_index_of_node[static_cast<size_t>(node_of[static_cast<size_t>(i)])];
-          if (a < 0) continue;
-          const LevelNode& nd = level[static_cast<size_t>(a)];
-          if (!nd.split) continue;
-          const intp row = rows == nullptr ? i : rows[i];
-          const std::uint8_t bin = binned_.cols[static_cast<size_t>(cols_[nd.col])][row];
-          const bool go_left = bin == kMissingBin ? nd.missing_left : (bin <= nd.bin);
-          const intp child = left_child_of[static_cast<size_t>(a)] + (go_left ? 0 : 1);
-          node_of[static_cast<size_t>(i)] = static_cast<std::int32_t>(first_child_id + child);
-          const double w = Wd(i);
-          if (w != 0.0) acc[child] += w * g_[i] * g_[i];
-        }
-      }
-    });
-    for (intp blk = 0; blk < n_blocks; blk++)
+    if (on_device) {
+      std::vector<std::int64_t> q2(static_cast<size_t>(n_next), 0);
+      session->ApplySplitsSumSquares(splits.data(), static_cast<intp>(splits.size()),
+                                     static_cast<std::int32_t>(first_child_id), n_next, q2.data());
       for (intp cidx = 0; cidx < n_next; cidx++)
-        next[static_cast<size_t>(cidx)].s.sum_g2 += part[static_cast<size_t>(blk * n_next + cidx)];
-    if (comm_ != nullptr) {
-      std::vector<double> g2(static_cast<size_t>(n_next));
-      for (intp cidx = 0; cidx < n_next; cidx++) g2[static_cast<size_t>(cidx)] = next[static_cast<size_t>(cidx)].s.sum_g2;
-      comm_->SumF64(g2.data(), g2.size());
-      for (intp cidx = 0; cidx < n_next; cidx++) next[static_cast<size_t>(cidx)].s.sum_g2 = g2[static_cast<size_t>(cidx)];
+        next[static_cast<size_t>(cidx)].s.sum_g2 = static_cast<double>(q2[static_cast<size_t>(cidx)]) * inv_scale_2_;
+    } else {
+      const intp n_blocks = (n_ + kSumBlock - 1) / kSumBlock;
+      std::vector<double> part(static_cast<size_t>(n_blocks * n_next), 0.0);
+      ParallelFor(n_blocks, n_threads_, 1, [&](intp bb, intp be) {
+        for (intp blk = bb; blk < be; blk++) {
+          double* acc = part.data() + blk * n_next;
+          const intp e = std::min(n_, (blk + 1) * kSumBlock);
+          for (intp i = blk * kSumBlock; i < e; i++) {
+            const intp a = level_index_of_node[static_cast<size_t>(node_of[static_cast<size_t>(i)])];
+            if (a < 0) continue;
+            const LevelNode& nd = level[static_cast<size_t>(a)];
+            if (!nd.split) continue;
+            const intp row = rows == nullptr ? i : rows[i];
+            const std::uint8_t bin = binned_.cols[static_cast<size_t>(cols_[nd.col])][row];
+            const bool go_left = bin == kMissingBin ? nd.missing_left : (bin <= nd.bin);
+            const intp child = left_child_of[static_cast<size_t>(a)] + (go_left ? 0 : 1);
+            node_of[static_cast<size_t>(i)] = static_cast<std::int32_t>(first_child_id + child);
+            const double w = Wd(i);
+            if (w != 0.0) acc[child] += w * g_[i] * g_[i];
+          }
+        }
+      });
+      for (intp blk = 0; blk < n_blocks; blk++)
+        for (intp cidx = 0; cidx < n_next; cidx++)
+          next[static_cast<size_t>(cidx)].s.sum_g2 += part[static_cast<size_t>(blk * n_next + cidx)];
+      if (comm_ != nullptr) {
+        std::vector<double> g2(static_cast<size_t>(n_next));
+        for (intp cidx = 0; cidx < n_next; cidx++) g2[static_cast<size_t>(cidx)] = next[static_cast<size_t>(cidx)].s.sum_g2;
+        comm_->SumF64(g2.data(), g2.size());
+        for (intp cidx = 0; cidx < n_next; cidx++) next[static_cast<size_t>(cidx)].s.sum_g2 = g2[static_cast<size_t>(cidx)];
+      }
+      session->ApplySplits(splits.data(), static_cast<intp>(splits.size()));
     }
-    session->ApplySplits(splits.data(), static_cast<intp>(splits.size()));
 
     // Add the children to the tree (in the order of `next`) and link them.
     for (intp cidx = 0; cidx < n_next; cidx++)
@@ -459,7 +503,7 @@ Tree HistBuilder::Build(const intp* rows, std::vector<std::int32_t>* leaf_of) {
   }
 
   tree.max_depth = max_depth_seen;
-  if (leaf_of != nullptr) leaf_of->swap(node_of);
+  if (leaf_of != nullptr && !on_device) leaf_of->swap(node_of);
   return tree;
 }
 
@@ -560,6 +604,12 @@ Tree BuildHistTree(const BinnedMatrix& binned, HistDevice* device, const intp* r
                    Communicator* comm) {
   HistBuilder builder(binned, device, n_rows, cols, n_cols, g, w, params, n_threads, comm);
   return builder.Build(rows, leaf_of);
+}
+
+Tree BuildHistTreeOnDevice(const BinnedMatrix& binned, HistSession* session, intp n_rows, const intp* cols,
+                           intp n_cols, const HistTreeParams& params, int n_threads) {
+  HistBuilder builder(binned, session, n_rows, cols, n_cols, params, n_threads);
+  return builder.Build(nullptr, nullptr);
 }
 
 }  // namespace ngb

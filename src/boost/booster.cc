@@ -5,6 +5,7 @@
 #include <cstring>
 #include <limits>
 
+#include "boost/tree_learner.h"
 #include "collective/communicator.h"
 #include "core/parallel.h"
 #include "numerics/reduce.h"
@@ -450,6 +451,147 @@ FitOutput FitLoop(Model* model, const BoosterConfig& cfg, Manifold* manifold,
     }
 
     if (mean_row_norm(proj.data(), nb) < cfg.tol) {
+      if (cfg.verbose && hooks.on_message) hooks.on_message(1, itr, 0.0);
+      break;
+    }
+    if (hooks.on_iteration_end) hooks.on_iteration_end();
+  }
+  return out;
+}
+
+FitOutput FitLoopOnDevice(Model* model, const BoosterConfig& cfg, HistContext* context,
+                          DeviceTrainer* trainer, const std::vector<ExactTreeSpec>& specs,
+                          const DataRef& train, const double* sample_weight, Manifold* manifold,
+                          const DataRef* val, const double* val_weight, MT19937* rng,
+                          const FitHooks& hooks) {
+  FitOutput out;
+  const intp n = train.n, p = train.p, k = trainer->n_params();
+  const int nt = cfg.n_threads;
+  PoolScope pool(nt);
+  Stopwatch watch;
+  const BinnedMatrix& binned = *context->binned;
+
+  std::vector<double> val_params;
+  double best_val_loss = kInf;
+  if (val != nullptr) {
+    val_params.resize(static_cast<size_t>(val->n * k));
+    PredParam(*model, cfg.learning_rate, *val, 0, nt, val_params.data());
+  }
+  std::vector<intp> all_cols(static_cast<size_t>(p));
+  for (intp j = 0; j < p; j++) all_cols[static_cast<size_t>(j)] = j;
+
+  const intp first_itr = static_cast<intp>(model->iterations.size());
+  watch.Lap(&out.t_setup);
+  for (intp itr = first_itr; itr < cfg.n_estimators + first_itr; itr++) {
+    // ---- the columns of this iteration (NGBoost.sample) ----
+    std::vector<intp> col_idx;
+    if (cfg.col_sample != 1.0) {
+      intp col_size = 0;
+      if (cfg.col_sample > 0.0) {
+        col_size = static_cast<intp>(cfg.col_sample * static_cast<double>(p));
+        if (col_size < 1) col_size = 1;
+      }
+      if (col_size > p)
+        throw SampleError("Cannot take a larger sample than population when 'replace=False'");
+      col_idx = rng->ChoiceNoReplace(p, col_size);
+    } else {
+      col_idx = all_cols;
+    }
+    const intp n_cols = static_cast<intp>(col_idx.size());
+    context->device->SetBatch(static_cast<std::uint64_t>(itr), nullptr, n, col_idx.data(), n_cols);
+    context->batch_id = static_cast<std::uint64_t>(itr);
+
+    // ---- loss and gradient ----
+    const double loss = trainer->TotalScore(0.0);
+    out.loss_list.push_back(loss);
+    watch.Lap(&out.t_loss);
+    if (!trainer->Gradients(cfg.natural_gradient)) {
+      out.status = FitOutput::kNonFiniteGradient;
+      out.status_itr = itr;
+      out.failed_col_idx = col_idx;
+      return out;
+    }
+    watch.Lap(&out.t_grad);
+
+    // ---- one tree per parameter, grown from the device's histograms ----
+    IterationRecord rec;
+    rec.learners.resize(static_cast<size_t>(k));
+    rec.seeds.assign(static_cast<size_t>(k), -1);
+    for (intp j = 0; j < k; j++) {
+      ExactTreeParams resolved = ResolveExactTreeParams(specs[static_cast<size_t>(j)], n, sample_weight);
+      HistTreeParams params;
+      params.max_depth = resolved.max_depth;
+      params.min_samples_split = resolved.min_samples_split;
+      params.min_samples_leaf = resolved.min_samples_leaf;
+      params.min_weight_leaf = resolved.min_weight_leaf;
+      params.min_impurity_decrease = resolved.min_impurity_decrease;
+      std::unique_ptr<HistSession> session = trainer->TreeSession(j);
+      Tree tree = BuildHistTreeOnDevice(binned, session.get(), n, col_idx.data(), n_cols, params, nt);
+      trainer->SetProjection(j, tree.value.data(), tree.node_count());
+      rec.learners[static_cast<size_t>(j)] =
+          std::make_unique<FittedHistTree>(std::move(tree), std::vector<std::int32_t>());
+    }
+    watch.Lap(&out.t_trees);
+
+    // ---- line search (NGBoost.line_search) ----
+    const double base_norm = trainer->MeanRowNorm(1);
+    double scale = 1.0;
+    bool is_int = true;
+    while (true) {
+      const double trial = trainer->TotalScore(scale);
+      if (!std::isfinite(trial) || trial > loss || scale > 256) break;
+      scale = scale * 2;
+    }
+    while (true) {
+      const double trial = trainer->TotalScore(scale);
+      if (scale * base_norm < cfg.tol) break;
+      if (std::isfinite(trial) && trial < loss) break;
+      scale = scale * 0.5;
+      is_int = false;
+    }
+    rec.scale = scale;
+    rec.scale_is_int = is_int;
+    rec.col_idx = col_idx;
+    watch.Lap(&out.t_line_search);
+
+    const double step = cfg.learning_rate * scale;
+    trainer->Step(step);
+
+    double val_loss = 0.0;
+    bool stop = false;
+    if (val != nullptr) {
+      const intp nv = val->n;
+      std::vector<double> vpred(static_cast<size_t>(nv));
+      for (intp j = 0; j < k; j++) {
+        rec.learners[static_cast<size_t>(j)]->PredictAll(*val, col_idx.data(), n_cols, nt, vpred.data());
+        for (intp i = 0; i < nv; i++) val_params[static_cast<size_t>(i * k + j)] -= step * vpred[static_cast<size_t>(i)];
+      }
+      RowSet vrows;
+      vrows.n = nv;
+      val_loss = manifold->TotalScore(*val, vrows, val_params.data(), val_weight);
+      out.val_loss_list.push_back(val_loss);
+      if (val_loss < best_val_loss) {
+        best_val_loss = val_loss;
+        out.has_best = true;
+        out.best_val_loss_itr = itr;
+        out.best_val_loss = val_loss;
+      }
+      if (cfg.use_early_stopping &&
+          static_cast<intp>(out.val_loss_list.size()) > cfg.early_stopping_rounds &&
+          best_val_loss < MinOfTail(out.val_loss_list, cfg.early_stopping_rounds)) {
+        if (cfg.verbose && hooks.on_message) hooks.on_message(0, out.best_val_loss_itr, best_val_loss);
+        stop = true;
+      }
+    }
+
+    model->iterations.push_back(std::move(rec));
+    watch.Lap(&out.t_update);
+    if (stop) break;
+
+    if (cfg.verbose && cfg.verbose_eval > 0 && itr % cfg.verbose_eval == 0 && hooks.on_verbose) {
+      hooks.on_verbose(itr, loss, val_loss, scale, trainer->MeanRowNorm(0) * scale);
+    }
+    if (base_norm < cfg.tol) {
       if (cfg.verbose && hooks.on_message) hooks.on_message(1, itr, 0.0);
       break;
     }

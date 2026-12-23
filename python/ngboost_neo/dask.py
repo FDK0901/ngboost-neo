@@ -32,12 +32,13 @@ import uuid
 
 import numpy as np
 from sklearn.preprocessing import LabelEncoder
-from sklearn.utils import check_random_state
+from sklearn.utils import check_array, check_random_state
 
 from ngboost_neo import _core
-from ngboost_neo.api import NGBClassifier, NGBRegressor
+from ngboost_neo.api import NGBClassifier, NGBRegressor, NGBSurvival
+from ngboost_neo.helpers import Y_from_censored
 
-__all__ = ["DaskNGBRegressor", "DaskNGBClassifier", "train"]
+__all__ = ["DaskNGBRegressor", "DaskNGBClassifier", "DaskNGBSurvival", "train"]
 
 _HUBS = {}  # hubs running in this process (the scheduler's), by key
 
@@ -79,7 +80,19 @@ def _fresh_fit(est, X, Y, **kwargs):
     return est.partial_fit(X, Y, **kwargs)
 
 
-def _train_on_worker(template, verbose, collective, classes, x_parts, y_parts, w_parts, xv_parts, yv_parts):
+def _targets(y_parts, e_parts, empty_like=None):
+    """Targets of this worker: plain values, or (time, event) for survival."""
+    if not y_parts:
+        y = np.empty((0,))
+        return y if e_parts is None else Y_from_censored(y, np.empty((0,)))
+    y = _concat(y_parts)
+    if e_parts is None:
+        return y
+    return Y_from_censored(y, _concat(e_parts))
+
+
+def _train_on_worker(template, verbose, collective, classes, x_parts, y_parts, w_parts, xv_parts, yv_parts,
+                     e_parts=None, ev_parts=None):
     """Runs on one Dask worker: fit on this worker's rows, in step with the others.
 
     `template` is an unfitted estimator. It travels as a pickle, which rebuilds
@@ -106,8 +119,14 @@ def _train_on_worker(template, verbose, collective, classes, x_parts, y_parts, w
     if xv_parts is not None:
         n_features = np.asarray(x_parts[0]).shape[1]
         kwargs["X_val"] = _concat(xv_parts) if xv_parts else np.empty((0, n_features))
-        kwargs["Y_val"] = _concat(yv_parts) if yv_parts else np.empty((0,))
-    _fresh_fit(est, _concat(x_parts), _concat(y_parts), **kwargs)
+        kwargs["Y_val"] = _targets(yv_parts, ev_parts if e_parts is not None else None)
+    X = _concat(x_parts)
+    if e_parts is not None:
+        # NGBSurvival.fit validates X without allowing missing values
+        X = check_array(X, accept_sparse=True)
+        if "X_val" in kwargs and len(kwargs["X_val"]):
+            kwargs["X_val"] = check_array(kwargs["X_val"], accept_sparse=True)
+    _fresh_fit(est, X, _targets(y_parts, e_parts), **kwargs)
     if collective["rank"] != 0:
         return None
     est.__dict__.pop("_collective", None)
@@ -144,9 +163,12 @@ def _row_parts(arr, client):
     return client.compute(delayed)
 
 
-def train(estimator, X, y, *, sample_weight=None, X_val=None, y_val=None, client=None):
-    """Fit ``estimator`` (an NGBRegressor or NGBClassifier) on Dask collections.
+def train(estimator, X, y, *, sample_weight=None, X_val=None, y_val=None, event=None, event_val=None,
+          client=None):
+    """Fit ``estimator`` (NGBRegressor, NGBClassifier or NGBSurvival) on Dask collections.
 
+    For NGBSurvival ``y`` holds the times and ``event`` the event indicators
+    (1: the time is an event, 0: it is a censoring time).
     Returns the estimator, fitted. Its ``tree_method`` is taken as "hist".
     """
     from distributed import default_client, wait  # pylint: disable=import-outside-toplevel
@@ -161,20 +183,29 @@ def train(estimator, X, y, *, sample_weight=None, X_val=None, y_val=None, client
     w = _as_dask_array(sample_weight, client, n_workers_total)
     if w is not None:
         w = w.rechunk(X.chunks[0])
+    is_survival = isinstance(estimator, NGBSurvival)
+    if is_survival and event is None:
+        raise ValueError("NGBSurvival needs the event indicators (event=...)")
+    e = _as_dask_array(event, client, n_workers_total) if is_survival else None
+    if e is not None:
+        e = e.rechunk(X.chunks[0])
     has_val = X_val is not None and y_val is not None
+    e_val = None
     if has_val:
         X_val = _as_dask_array(X_val, client, n_workers_total).rechunk({1: -1})
         y_val = _as_dask_array(y_val, client, n_workers_total).rechunk(X_val.chunks[0])
+        if is_survival:
+            if event_val is None:
+                raise ValueError("NGBSurvival needs the validation event indicators (event_val=...)")
+            e_val = _as_dask_array(event_val, client, n_workers_total).rechunk(X_val.chunks[0])
 
-    held = [a for a in (X, y, w, X_val if has_val else None, y_val if has_val else None) if a is not None]
-    held = client.persist(held)
+    names = ["X", "y", "w", "e", "X_val", "y_val", "e_val"]
+    arrays = dict(zip(names, (X, y, w, e, X_val if has_val else None, y_val if has_val else None, e_val)))
+    present = [k for k in names if arrays[k] is not None]
+    held = client.persist([arrays[k] for k in present])
     wait(held)
-    X, y = held[0], held[1]
-    rest = held[2:]
-    if w is not None:
-        w, rest = rest[0], rest[1:]
-    if has_val:
-        X_val, y_val = rest
+    arrays.update(dict(zip(present, held)))
+    X, y, w, e, X_val, y_val, e_val = (arrays[k] for k in names)
 
     # ---- what all workers must agree on is decided here, once ----
     # A fresh, aligned, contiguous copy: arrays rebuilt from network buffers can
@@ -193,7 +224,11 @@ def train(estimator, X, y, *, sample_weight=None, X_val=None, y_val=None, client
                 f"NGBClassifier Dist expects {estimator.Dist.n_classes} classes, got {len(classes)}."
             )
         y_all = encoder.transform(y_all)
-    init_params = np.asarray(estimator.Manifold.fit(y_all))
+    if is_survival:
+        e_all = np.require(np.array(e.compute(), order="C", copy=True), requirements=["A", "O", "C"])
+        init_params = np.asarray(estimator.Manifold.fit(Y_from_censored(y_all, e_all)))
+    else:
+        init_params = np.asarray(estimator.Manifold.fit(y_all))
 
     params = estimator.get_params(deep=False)
     seed = int(check_random_state(params["random_state"]).randint(np.iinfo(np.int32).max))
@@ -206,26 +241,32 @@ def train(estimator, X, y, *, sample_weight=None, X_val=None, y_val=None, client
     # ---- which worker holds which rows ----
     x_parts, y_parts = _row_parts(X, client), _row_parts(y, client)
     w_parts = _row_parts(w, client) if w is not None else None
-    wait(x_parts + y_parts + (w_parts or []))
+    e_parts = _row_parts(e, client) if e is not None else None
+    wait(x_parts + y_parts + (w_parts or []) + (e_parts or []))
     who_has = client.who_has(x_parts)
     by_worker = {}
     for i, part in enumerate(x_parts):
         holders = who_has[part.key]
         worker = holders[0]
-        entry = by_worker.setdefault(worker, ([], [], []))
+        entry = by_worker.setdefault(worker, ([], [], [], []))
         entry[0].append(part)
         entry[1].append(y_parts[i])
         if w_parts is not None:
             entry[2].append(w_parts[i])
+        if e_parts is not None:
+            entry[3].append(e_parts[i])
     workers = sorted(by_worker)
     val_by_worker = None
     if has_val:
         xv_parts, yv_parts = _row_parts(X_val, client), _row_parts(y_val, client)
-        val_by_worker = {wk: ([], []) for wk in workers}
+        ev_parts = _row_parts(e_val, client) if e_val is not None else None
+        val_by_worker = {wk: ([], [], []) for wk in workers}
         for i, part in enumerate(xv_parts):
             entry = val_by_worker[workers[i % len(workers)]]
             entry[0].append(part)
             entry[1].append(yv_parts[i])
+            if ev_parts is not None:
+                entry[2].append(ev_parts[i])
 
     # ---- the hub runs next to the scheduler; every worker connects to it ----
     key = uuid.uuid4().hex
@@ -243,11 +284,12 @@ def train(estimator, X, y, *, sample_weight=None, X_val=None, y_val=None, client
                 "init_params": init_params,
             }
             parts = by_worker[worker]
-            val_parts = val_by_worker[worker] if has_val else (None, None)
+            val_parts = val_by_worker[worker] if has_val else (None, None, None)
             futures.append(
                 client.submit(
                     _train_on_worker, template, bool(params["verbose"]) and rank == 0,
                     collective, classes, parts[0], parts[1], parts[2], val_parts[0], val_parts[1],
+                    parts[3] if is_survival else None, val_parts[2] if is_survival else None,
                     workers=[worker], allow_other_workers=False, pure=False,
                 )
             )
@@ -275,7 +317,7 @@ def train(estimator, X, y, *, sample_weight=None, X_val=None, y_val=None, client
 def _plain_class(estimator):
     """NGBRegressor / NGBClassifier for an estimator of this module's classes."""
     for cls in type(estimator).__mro__:
-        if cls in (NGBRegressor, NGBClassifier):
+        if cls in (NGBRegressor, NGBClassifier, NGBSurvival):
             return cls
     return type(estimator)
 
@@ -343,3 +385,16 @@ class DaskNGBClassifier(_DaskMixin, NGBClassifier):
         if isinstance(X, da.Array) or hasattr(X, "to_dask_array"):
             return self._blockwise("predict_proba", X, new_cols=len(self.classes_), max_iter=max_iter)
         return super().predict_proba(X, max_iter)
+
+
+class DaskNGBSurvival(_DaskMixin, NGBSurvival):
+    """NGBSurvival trained on Dask collections, one worker per device."""
+
+    __doc__ = (__doc__ or "") + "\n\n" + (NGBSurvival.__doc__ or "")
+
+    # pylint: disable=arguments-differ,arguments-renamed
+    def fit(self, X, T, E, X_val=None, T_val=None, E_val=None, sample_weight=None, **kwargs):
+        if kwargs:
+            raise TypeError(f"not supported in a distributed fit: {sorted(kwargs)}")
+        return train(self, X, T, sample_weight=sample_weight, X_val=X_val, y_val=T_val, event=E,
+                     event_val=E_val, client=self.client)

@@ -977,6 +977,8 @@ class NGBoost:
             "trees": [s is not None for s in tree_specs],
             "tree_method": method,
             "device": device,
+            # True when scores, gradients and the line search ran on the device too
+            "on_device": bool(out["on_device"]),
             "threads": threads,
             "seconds": dict(out["timing"]),
         }

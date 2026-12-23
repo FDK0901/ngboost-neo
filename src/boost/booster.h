@@ -14,6 +14,9 @@
 namespace ngb {
 
 class Communicator;
+class DeviceTrainer;
+struct HistContext;
+struct ExactTreeSpec;
 
 struct BoosterConfig {
   intp n_estimators = 500;
@@ -91,5 +94,16 @@ FitOutput FitLoop(Model* model, const BoosterConfig& cfg, Manifold* manifold,
                   MT19937* rng, const FitHooks& hooks, MT19937* row_rng = nullptr);
 // rng draws what all workers must agree on (the columns of an iteration);
 // row_rng, when given, draws this worker's own row subsample.
+
+// The same loop with the parameters of every row, their gradients, the line
+// search and the update kept on a device (see DeviceTrainer). All rows take
+// part in every iteration (no row subsampling); the trees are histogram trees
+// grown from that device's histograms. `specs` holds one tree specification
+// per distribution parameter. A validation set is followed on the host.
+FitOutput FitLoopOnDevice(Model* model, const BoosterConfig& cfg, HistContext* context,
+                          DeviceTrainer* trainer, const std::vector<ExactTreeSpec>& specs,
+                          const DataRef& train, const double* sample_weight, Manifold* manifold,
+                          const DataRef* val, const double* val_weight, MT19937* rng,
+                          const FitHooks& hooks);
 
 }  // namespace ngb

@@ -21,7 +21,7 @@ gpu = NGBRegressor(device="cuda").fit(X, y)                       # or "rocm", "
 | `tree_method` | Where | What it guarantees |
 |---|---|---|
 | `"exact"` (what `"auto"` means on `device="cpu"`) | CPU | The same model as the Python reference with the same `random_state`: identical trees, step sizes, losses and predictions, byte for byte, on the same machine and library versions. |
-| `"hist"` (what `"auto"` means on any other device) | CPU, CUDA, ROCm, MLX, distributed | Statistically equivalent to the reference (held-out scores within one standard error over 10 seeds on the test datasets), and much faster. The model does not depend on the thread count, the device or the number of workers. |
+| `"hist"` (what `"auto"` means on any other device) | CPU, CUDA, ROCm, MLX, distributed | Statistically equivalent to the reference (held-out scores within one standard error over 10 seeds on the test datasets), and much faster. The model does not depend on the thread count or the number of workers, nor on the device while scores are computed on the host; when a GPU computes them too, it matches the CPU model to within rounding. |
 
 `device` is `"cpu"` (default), `"cuda"`, `"cuda:N"`, `"rocm"`, `"rocm:N"`, `"mlx"`,
 or `"gpu"` for whichever GPU backend the build has. A device the build or the
@@ -61,8 +61,11 @@ depends on.
   from the same loop with the reference's semantics. MultivariateNormal, Beta
   and BetaBernoulli currently take this path as well.
 - On a GPU (`cuda`, `rocm`, `mlx`) the histograms of the trees are built on
-  the device. Scores, gradients and the line search still run on the CPU; see
-  [docs/benchmarks.md](docs/benchmarks.md) for what that means for speed.
+  the device. For the default regressor (Normal with LogScore, all rows in
+  every iteration, one process) on CUDA and ROCm the parameters, gradients,
+  line search and update stay on the device as well, and the host only picks
+  the splits. Other distributions and scores, row subsampling, distributed fits
+  and MLX keep scoring on the CPU; see [docs/benchmarks.md](docs/benchmarks.md).
 
 `model.base_models` holds real `sklearn.tree.DecisionTreeRegressor` objects
 (created on first access), so SHAP's `TreeExplainer`, pickling, `skops` and

@@ -257,5 +257,84 @@ def test_device_builds_the_same_model_as_cpu(device, kw):
                   Dist=getattr(ND, dist_name), Base=DecisionTreeRegressor(max_depth=depth, min_samples_leaf=msl), **kw)
     cpu = ngboost_neo.NGBRegressor(device="cpu", **common).fit(X, y, sample_weight=w)
     dev = ngboost_neo.NGBRegressor(device=device, **common).fit(X, y, sample_weight=w)
-    assert dev._state().report["device"].startswith(device.split(":")[0])
-    assert model_bytes(dev, X) == model_bytes(cpu, X), f"{device} built a different model than cpu"
+    report = dev._state().report
+    assert report["device"].startswith(device.split(":")[0])
+    if report["on_device"]:
+        # scores and gradients were computed by the device's own exp / log
+        assert_close_models(dev, cpu, X)
+    else:
+        assert model_bytes(dev, X) == model_bytes(cpu, X), f"{device} built a different model than cpu"
+
+
+def assert_close_models(a, b, X):
+    """The same trees and step sizes, and parameters equal up to the last bits."""
+    assert a.scalings == b.scalings
+    assert len(a.base_models) == len(b.base_models)
+    for ra, rb in zip(a.base_models, b.base_models):
+        for ta, tb in zip(ra, rb):
+            na, nb = ta.tree_.__getstate__()["nodes"], tb.tree_.__getstate__()["nodes"]
+            for field in ("left_child", "right_child", "feature", "threshold", "n_node_samples", "missing_go_to_left"):
+                assert (na[field] == nb[field]).all(), field
+            np.testing.assert_allclose(ta.tree_.value, tb.tree_.value, rtol=1e-9, atol=1e-12)
+    np.testing.assert_allclose(a.pred_param(X), b.pred_param(X), rtol=1e-9, atol=1e-11)
+    np.testing.assert_allclose(a.evals_result["train"]["LOGSCORE"], b.evals_result["train"]["LOGSCORE"], rtol=1e-11)
+
+
+@pytest.mark.parametrize("variant", ["plain", "weighted", "col_sample", "validation", "plain_gradient", "partial_fit"])
+def test_everything_on_the_device(device, variant):
+    """Normal / LogScore on a GPU with a trainer: parameters, gradients, the line
+    search and the update never leave the device."""
+    if device == "cpu":
+        pytest.skip("needs a GPU device")
+    _require(device)
+    rng = np.random.RandomState(8)
+    n = 40000
+    X = rng.randn(n, 10)
+    X[rng.rand(n, 10) < 0.04] = np.nan
+    y = np.nan_to_num(X[:, 0]) * 2 + np.sin(np.nan_to_num(X[:, 1]) * 3) + (0.3 + np.abs(np.nan_to_num(X[:, 2]))) * rng.randn(n)
+    kw = dict(n_estimators=30, verbose=False, random_state=4, learning_rate=0.1, tree_method="hist")
+    fit_kw = {}
+    if variant == "weighted":
+        w = rng.rand(n) + 0.1
+        w[:300] = 0.0
+        fit_kw["sample_weight"] = w
+    elif variant == "col_sample":
+        kw["col_sample"] = 0.6
+    elif variant == "validation":
+        kw.update(n_estimators=120, learning_rate=0.5, early_stopping_rounds=4)
+        Xv = rng.randn(4000, 10)
+        fit_kw.update(X_val=Xv, Y_val=Xv[:, 0] * 2 + np.sin(Xv[:, 1] * 3) + (0.3 + np.abs(Xv[:, 2])) * rng.randn(4000))
+    elif variant == "plain_gradient":
+        kw["natural_gradient"] = False
+
+    def run(dev_name):
+        m = ngboost_neo.NGBRegressor(device=dev_name, **kw).fit(X, y, **fit_kw)
+        if variant == "partial_fit":
+            m.partial_fit(X, y)
+        return m
+
+    dev, cpu = run(device), run("cpu")
+    report = dev._state().report
+    if not report["on_device"]:
+        pytest.skip(f"device {device!r} has no trainer; scores stay on the host there")
+    assert cpu._state().report["on_device"] is False
+    assert_close_models(dev, cpu, X)
+    if variant == "validation":
+        assert len(dev.base_models) == len(cpu.base_models) and dev.best_val_loss_itr == cpu.best_val_loss_itr
+        np.testing.assert_allclose(dev.evals_result["val"]["LOGSCORE"], cpu.evals_result["val"]["LOGSCORE"], rtol=1e-10)
+    # a fit on the device is reproducible, byte for byte
+    assert model_bytes(run(device), X) == model_bytes(dev, X)
+
+
+def test_other_configurations_keep_scores_on_the_host(device):
+    if device == "cpu":
+        pytest.skip("needs a GPU device")
+    _require(device)
+    rng = np.random.RandomState(1)
+    X = rng.randn(3000, 5)
+    y = np.exp(X[:, 0] / 3 + 0.2 * rng.randn(3000))
+    for kw in (dict(Dist=ND.LogNormal), dict(Score=NS.CRPScore), dict(minibatch_frac=0.5)):
+        m = ngboost_neo.NGBRegressor(n_estimators=5, verbose=False, random_state=0, tree_method="hist",
+                                     device=device, **kw).fit(X, y)
+        assert m._state().report["on_device"] is False
+        assert m._state().report["device"].startswith(device.split(":")[0])

@@ -84,6 +84,7 @@ class HistTreeLearner final : public BaseLearner {
   }
   std::unique_ptr<FittedLearner> Fit(const FitBatch& batch, const double* g, const double* w,
                                      std::int64_t seed) override;
+  const ExactTreeSpec& spec() const { return spec_; }
 
  private:
   ExactTreeSpec spec_;
