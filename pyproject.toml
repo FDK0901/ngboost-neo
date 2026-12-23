@@ -1,0 +1,41 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "nanobind>=2.4"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "ngboost-neo"
+version = "0.1.0"
+description = "NGBoost (natural gradient boosting for probabilistic prediction) with a C++ core: multi-core, GPU and distributed, and bit-for-bit compatible with the Python reference on CPU."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+# The same runtime dependencies as the reference implementation, whose public
+# modules (including ngboost.evaluation) this package reproduces.
+dependencies = [
+    "numpy>=1.21.2",
+    "scipy>=1.7.2",
+    "scikit-learn>=1.6,<2.0",
+    "sympy>=1.12",
+    "joblib>=1.2",
+    "tqdm>=4.3",
+    "lifelines>=0.25",
+    "matplotlib>=3.10.0",
+]
+
+[project.optional-dependencies]
+dask = ["dask[array]", "distributed"]
+mlx = ["mlx"]
+
+[tool.scikit-build]
+cmake.version = ">=3.24"
+cmake.build-type = "Release"
+wheel.packages = ["python/ngboost_neo"]
+sdist.include = ["src", "include", "third_party", "python", "CMakeLists.txt", "LICENSE", "NOTICE", "README.md"]
+sdist.exclude = ["tools", "tests", "bench", "docs", "build*"]
+
+# GPU backends are chosen when the wheel is built, for example:
+#   pip install . -C cmake.define.NGB_USE_CUDA=ON        (NVIDIA, needs the CUDA toolkit)
+#   pip install . -C cmake.define.NGB_USE_HIP=ON         (AMD, needs ROCm)
+#   pip install . -C cmake.define.NGB_USE_MLX=ON         (Apple silicon, needs `pip install mlx` first)
+[tool.scikit-build.cmake.define]
+NGB_BUILD_PYTHON = "ON"

@@ -1,0 +1,442 @@
+"""Glue between the Python estimators and the native core.
+
+Decides which parts of a fit can run natively (distribution kernel, exact tree),
+exposes the remaining Python objects to the core through callbacks, and turns
+native trees back into scikit-learn estimators on demand.
+"""
+
+# pylint: disable=protected-access,too-many-arguments,too-many-positional-arguments
+import glob
+import numbers
+import os
+import sys
+import warnings
+
+import numpy as np
+from scipy.sparse import issparse
+from sklearn.base import clone
+from sklearn.tree import DecisionTreeRegressor
+from sklearn.tree._tree import NODE_DTYPE, Tree  # pylint: disable=no-name-in-module
+
+from ngboost_neo import _core, _registry
+
+TRAIN, VAL, PREDICT = 0, 1, 2
+
+_UINT32_MAX = 2**32 - 1
+
+
+# ---------------------------------------------------------------------------
+# threads
+# ---------------------------------------------------------------------------
+
+
+def n_threads(n_jobs):
+    """Threads for the native engine: None means all cores (joblib rules otherwise)."""
+    cores = os.cpu_count() or 1
+    if n_jobs is None:
+        return cores
+    n_jobs = int(n_jobs)
+    if n_jobs < 0:
+        return max(1, cores + 1 + n_jobs)
+    return max(1, n_jobs)
+
+
+# ---------------------------------------------------------------------------
+# distribution kernels
+# ---------------------------------------------------------------------------
+
+
+def kernel_spec(est):
+    """Describe the native kernel for est.Dist / est.Score, or return None.
+
+    A kernel is used only for an unmodified built-in distribution class (the
+    class object itself, not a subclass) and the stock LogScore / CRPScore.
+    """
+    from ngboost_neo.scores import CRPScore, LogScore  # pylint: disable=import-outside-toplevel
+
+    dist = est.Dist
+    tag = dist.__dict__.get("_ngb_native")
+    if tag is None:
+        return None
+    if not _registry.unmodified(dist) or not _registry.manifold_is_standard(est):
+        return None
+    if est.Score is LogScore:
+        score = "LogScore"
+    elif est.Score is CRPScore:
+        score = "CRPScore"
+    else:
+        return None
+    name, size, param_attr = tag
+    param = 0.0 if param_attr is None else float(getattr(dist, param_attr))
+    censored = "censored_scores" in dist.__dict__
+    if not _core.has_kernel(name, score, censored, int(size), param):
+        return None
+    return {
+        "kind": "native",
+        "dist": name,
+        "score": score,
+        "censored": censored,
+        "size": int(size),
+        "param": param,
+    }
+
+
+def native_targets(est, spec, Y):
+    """Targets for the native kernel, or None if Y needs the Python path."""
+    Y = np.asarray(Y)
+    if spec["censored"]:
+        if Y.dtype.names is not None:
+            if Y.dtype.names != ("Event", "Time"):
+                return None
+            event = np.ascontiguousarray(Y["Event"], dtype=np.uint8)
+            time = np.ascontiguousarray(Y["Time"], dtype=np.float64)
+        else:
+            # NGBRegressor with a distribution that has only censored scores:
+            # every row is an observed event (Y_from_censored(Y) with E=None).
+            if Y.ndim != 1 or Y.dtype.kind not in "fiub":
+                return None
+            # Y_from_censored() casts the times to float64 before any arithmetic
+            time = np.ascontiguousarray(Y, dtype=np.float64)
+            event = np.ones(time.shape[0], dtype=np.uint8)
+        return {"y": time, "event": event}
+    if getattr(est._dist_class, "problem_type", None) == "classification" or hasattr(
+        est._dist_class, "class_probs"
+    ):
+        if Y.ndim != 1 or Y.dtype.kind not in "iu":
+            return None
+        n_classes = spec["size"]
+        if Y.size and (Y.min() < 0 or Y.max() >= n_classes):
+            return None
+        return {"label": np.ascontiguousarray(Y, dtype=np.int64)}
+    if not _exact_real(Y):
+        return None
+    if est.multi_output:
+        if Y.ndim != 2:
+            return None
+        return {"y": np.ascontiguousarray(Y, dtype=np.float64)}
+    if Y.ndim != 1:
+        return None
+    return {"y": np.ascontiguousarray(Y, dtype=np.float64)}
+
+
+def _exact_real(Y):
+    """True when float64 arithmetic on Y equals NumPy's arithmetic on Y as given.
+
+    float64 always qualifies. Integers and booleans qualify while they are small
+    enough that NumPy's integer squares and sums stay exact in float64. Other
+    dtypes (float32: NumPy would square in single precision) take the Python path.
+    """
+    if Y.dtype == np.float64:
+        return True
+    if Y.dtype.kind in "iub":
+        return Y.size == 0 or int(np.max(np.abs(Y.astype(np.int64, copy=False)))) <= 2**26
+    return False
+
+
+# ---------------------------------------------------------------------------
+# base learners
+# ---------------------------------------------------------------------------
+
+_TREE_DEFAULTS = DecisionTreeRegressor().get_params(deep=False)
+_TREE_FREE = frozenset(
+    (
+        "max_depth",
+        "min_samples_split",
+        "min_samples_leaf",
+        "min_weight_fraction_leaf",
+        "min_impurity_decrease",
+        "random_state",
+    )
+)
+
+
+def _is_int(v):
+    return isinstance(v, numbers.Integral) and not isinstance(v, (bool, np.bool_))
+
+
+def _is_float(v):
+    return isinstance(v, numbers.Real) and not isinstance(v, numbers.Integral)
+
+
+def tree_spec(base, method="exact", max_bin=256):
+    """Native tree spec for a base learner (exact or histogram), or None.
+
+    The native tree reproduces DecisionTreeRegressor only for the options listed
+    in _TREE_FREE with every other option at its default; anything else (and any
+    subclass) is fitted by scikit-learn itself.
+    """
+    if type(base) is not DecisionTreeRegressor:  # pylint: disable=unidiomatic-typecheck
+        return None
+    params = base.get_params(deep=False)
+    if set(params) != set(_TREE_DEFAULTS):
+        return None
+    for key, value in params.items():
+        if key in _TREE_FREE:
+            continue
+        default = _TREE_DEFAULTS[key]
+        if value is default:
+            continue
+        if type(value) is not type(default) or value != default:
+            return None
+
+    spec = {"kind": "exact_tree"}
+    md = params["max_depth"]
+    if md is None:
+        spec["max_depth"] = None
+    elif _is_int(md) and md >= 1:
+        spec["max_depth"] = int(md)
+    else:
+        return None
+
+    mss = params["min_samples_split"]
+    if _is_int(mss) and mss >= 2:
+        spec["min_samples_split"], spec["min_samples_split_is_fraction"] = int(mss), False
+    elif _is_float(mss) and 0.0 < mss <= 1.0:
+        spec["min_samples_split"], spec["min_samples_split_is_fraction"] = float(mss), True
+    else:
+        return None
+
+    msl = params["min_samples_leaf"]
+    if _is_int(msl) and msl >= 1:
+        spec["min_samples_leaf"], spec["min_samples_leaf_is_fraction"] = int(msl), False
+    elif _is_float(msl) and 0.0 < msl < 1.0:
+        spec["min_samples_leaf"], spec["min_samples_leaf_is_fraction"] = float(msl), True
+    else:
+        return None
+
+    mwf = params["min_weight_fraction_leaf"]
+    if not (isinstance(mwf, numbers.Real) and not isinstance(mwf, bool) and 0.0 <= mwf <= 0.5):
+        return None
+    spec["min_weight_fraction_leaf"] = float(mwf)
+
+    mid = params["min_impurity_decrease"]
+    if not (isinstance(mid, numbers.Real) and not isinstance(mid, bool) and mid >= 0.0):
+        return None
+    spec["min_impurity_decrease"] = float(mid)
+
+    rs = params["random_state"]
+    if rs is None:
+        spec["random_state"] = None
+    elif _is_int(rs) and 0 <= rs <= _UINT32_MAX:
+        spec["random_state"] = int(rs)
+    else:
+        return None
+    if method == "hist":
+        if spec["max_depth"] is None or spec["max_depth"] > 12:
+            raise ValueError(
+                "tree_method='hist' grows trees level by level and needs the base "
+                "learner's max_depth to be between 1 and 12."
+            )
+        if not _is_int(max_bin) or not 2 <= max_bin <= 256:
+            raise ValueError("max_bin must be an integer between 2 and 256.")
+        spec["kind"] = "hist_tree"
+        spec["max_bin"] = int(max_bin)
+    return spec
+
+
+def python_learner_spec(base):
+    return {
+        "kind": "python",
+        "needs_seed": base.get_params().get("random_state", "set") is None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# datasets
+# ---------------------------------------------------------------------------
+
+
+def make_dataset(token, X, want_features, threads):
+    """Wrap X for the core. With want_features, also hand it float32 columns."""
+    n, p = X.shape
+    if not want_features or issparse(X):
+        return _core.Dataset(token, n, p, None, threads)
+    Xa = np.asarray(X)
+    if Xa.dtype.kind not in "fiub":
+        return _core.Dataset(token, n, p, None, threads)
+    # The cast scikit-learn's trees apply to their input.
+    with np.errstate(over="ignore", invalid="ignore"):
+        X32 = np.ascontiguousarray(Xa, dtype=np.float32)
+    return _core.Dataset(token, n, p, X32, threads)
+
+
+# ---------------------------------------------------------------------------
+# trees: native <-> scikit-learn
+# ---------------------------------------------------------------------------
+
+
+def sklearn_tree_from_native(base, seed, tree_tuple):
+    """A fitted DecisionTreeRegressor equal to the one scikit-learn would build."""
+    _, nodes_bytes, values_bytes, max_depth, n_features = tree_tuple
+    est = clone(base)
+    if seed is not None:
+        est.set_params(random_state=seed)
+    nodes = np.frombuffer(nodes_bytes, dtype=NODE_DTYPE).copy()
+    values = np.frombuffer(values_bytes, dtype=np.float64).reshape(-1, 1, 1).copy()
+    tree = Tree(
+        n_features,
+        np.array([1], dtype=np.intp),
+        1,
+        np.full(n_features, -1, dtype=np.intp),
+    )
+    tree.__setstate__(
+        {
+            "max_depth": int(max_depth),
+            "node_count": int(nodes.shape[0]),
+            "nodes": nodes,
+            "values": values,
+        }
+    )
+    est.is_categorical_ = None
+    est._categorical_encoder = None
+    est._preprocessor = None
+    est._categorical_counts = None
+    est.n_features_in_ = int(n_features)
+    est.n_outputs_ = 1
+    est.max_features_ = int(n_features)
+    est.tree_ = tree
+    return est
+
+
+def native_tree_from_sklearn(model):
+    """Tree tuple for a fitted single-output regression tree, or None."""
+    if type(model) is not DecisionTreeRegressor:  # pylint: disable=unidiomatic-typecheck
+        return None
+    tree = getattr(model, "tree_", None)
+    if tree is None or getattr(model, "n_outputs_", None) != 1:
+        return None
+    if getattr(model, "is_categorical_", None) is not None:
+        return None
+    state = tree.__getstate__()
+    nodes = state["nodes"]
+    if nodes.dtype != NODE_DTYPE:
+        return None
+    values = state["values"]
+    if values.shape != (nodes.shape[0], 1, 1):
+        return None
+    if nodes.shape[0] and np.any(nodes["split_kind"] > 0):
+        return None
+    return (
+        "tree",
+        nodes.tobytes(),
+        np.ascontiguousarray(values, dtype=np.float64).tobytes(),
+        int(state["max_depth"]),
+        int(tree.n_features),
+    )
+
+
+# ---------------------------------------------------------------------------
+# callbacks
+# ---------------------------------------------------------------------------
+
+
+class Bridge:
+    """Python base learners and datasets, as the core sees them."""
+
+    def __init__(self, base_learners=None, objs=None):
+        self.base_learners = base_learners
+        self.objs = [] if objs is None else objs
+        self.data = {}
+        self._batch_key = None
+        self._batch = None
+
+    def _select(self, token, rows, col_idx, building=False):
+        key = (token, None if rows is None else rows.tobytes(), col_idx.tobytes())
+        if key == self._batch_key:
+            return self._batch
+        X = self.data[token]
+        if rows is None and not building:
+            return X[:, col_idx]
+        # The reference builds the batch as X[idxs, :][:, col_idx], with
+        # idxs = arange(n) when there is no row subsampling.
+        idx = np.arange(X.shape[0]) if rows is None else rows
+        self._batch = X[idx, :][:, col_idx]
+        self._batch_key = key
+        return self._batch
+
+    def needs_seed(self, k):
+        return self.base_learners[k].get_params().get("random_state", "set") is None
+
+    def fit(self, k, token, rows, col_idx, g, w, seed):
+        X_batch = self._select(token, rows, col_idx, building=True)
+        learner = clone(self.base_learners[k])
+        if seed is not None:
+            learner.set_params(random_state=seed)
+        if w is None:
+            fitted = learner.fit(X_batch, g)
+        else:
+            fitted = learner.fit(X_batch, g, sample_weight=w)
+        self.objs.append(fitted)
+        return len(self.objs) - 1
+
+    def predict(self, handle, token, rows, col_idx):
+        Xs = self._select(token, rows, col_idx)
+        return np.ascontiguousarray(self.objs[handle].predict(Xs), dtype=np.float64)
+
+
+class ManifoldBridge:
+    """A Python distribution / score, as the core sees it."""
+
+    def __init__(self, manifold, targets):
+        self.manifold = manifold
+        self.targets = targets  # token -> Y
+
+    def _y(self, token, rows):
+        Y = self.targets[token]
+        return Y if rows is None else Y[rows]
+
+    def total_score(self, token, rows, params, weights):
+        return float(self.manifold(params.T).total_score(self._y(token, rows), weights))
+
+    def grad(self, token, rows, params, natural):
+        g = self.manifold(params.T).grad(self._y(token, rows), natural=natural)
+        return np.ascontiguousarray(g, dtype=np.float64)
+
+
+# ---------------------------------------------------------------------------
+# NumPy's own BLAS / LAPACK
+# ---------------------------------------------------------------------------
+
+# (dgesv, dgesdd, cblas_dgemm, cblas_dgemv, cblas_ddot, 64-bit integers)
+_BLAS_NAME_SCHEMES = (
+    ("scipy_dgesv_64_", "scipy_dgesdd_64_", "scipy_cblas_dgemm64_", "scipy_cblas_dgemv64_", "scipy_cblas_ddot64_", True),
+    ("dgesv_64_", "dgesdd_64_", "cblas_dgemm64_", "cblas_dgemv64_", "cblas_ddot64_", True),
+    ("scipy_dgesv_", "scipy_dgesdd_", "scipy_cblas_dgemm", "scipy_cblas_dgemv", "scipy_cblas_ddot", False),
+    ("dgesv_", "dgesdd_", "cblas_dgemm", "cblas_dgemv", "cblas_ddot", False),
+)
+
+
+def bind_numpy_lapack():
+    """Make the core call the BLAS / LAPACK that NumPy itself calls.
+
+    The natural gradient is a small linear solve per row; two LAPACK builds can
+    differ in its last bit, so matching the Python reference exactly means
+    calling NumPy's copy. On macOS that is Accelerate and the core links it
+    directly. Elsewhere NumPy bundles its own OpenBLAS, found here. Returns the
+    name of the backend in use.
+    """
+    if sys.platform == "darwin":
+        return _core.lapack_backend()
+    import ctypes  # pylint: disable=import-outside-toplevel
+
+    site = os.path.dirname(os.path.dirname(os.path.abspath(np.__file__)))
+    paths = []
+    for pattern in ("numpy.libs/lib*openblas*", "numpy.libs/lib*blas*", "numpy/.libs/lib*openblas*"):
+        paths.extend(sorted(glob.glob(os.path.join(site, pattern))))
+    for path in paths:
+        try:
+            lib = ctypes.CDLL(path)
+        except OSError:
+            continue
+        for names in _BLAS_NAME_SCHEMES:
+            if all(hasattr(lib, name) for name in names[:5]):
+                if _core.bind_lapack(path, *names):
+                    return _core.lapack_backend()
+    warnings.warn(
+        "ngboost_neo could not find the BLAS/LAPACK library NumPy uses; natural "
+        "gradients fall back to a built-in solver and may differ from the Python "
+        "reference in the last bit.",
+        RuntimeWarning,
+        stacklevel=2,
+    )
+    return _core.lapack_backend()

@@ -1,0 +1,62 @@
+# Distributed training
+
+Layout: one worker process per device (one per GPU, or several CPU workers),
+each holding a share of the rows. Every worker runs the same boosting loop on
+its rows; a hub combines what has to be global.
+
+| Quantity | How it is made global |
+|---|---|
+| Bin boundaries | each worker sends a sample of every feature; rank 0 merges them, places the cuts and broadcasts them (once per fit) |
+| Tree statistics and histograms | integer (fixed-point) sums over all workers, per tree level |
+| Split decisions, step size | computed from the global sums; rank 0's values are broadcast so that workers on different hardware cannot diverge |
+| Losses, norms, validation loss, the non-finite-gradient check | sums (or a maximum) over all workers |
+| Starting parameters | fitted once on the client from all targets |
+| Column subsample | drawn from a generator seeded alike on all workers |
+| Row subsample | drawn by each worker from its own rows |
+
+Because the histograms are integers, their sum does not depend on how the rows
+are split between workers. With `minibatch_frac=1.0` and up to 2**20 rows (the
+size up to which the bin boundaries use every row) the distributed model has
+the same splits, leaf values, step sizes and predictions as a single process
+with `tree_method="hist"`. This is tested for 1, 2 and 5 workers, for a Dask
+cluster of worker processes, and across two machines with different GPUs.
+
+## Dask
+
+```python
+from dask.distributed import Client
+from ngboost_neo.dask import DaskNGBRegressor, DaskNGBClassifier
+
+client = Client("tcp://scheduler:8786")
+model = DaskNGBRegressor(device="gpu", n_estimators=500)
+model.client = client          # optional; defaults to the current client
+model.fit(dX, dy, sample_weight=dw, X_val=dXv, Y_val=dyv)
+model.predict(dX)              # dask in, dask out; NumPy in, NumPy out
+```
+
+The hub runs in the scheduler process and listens on a free TCP port; workers
+must be able to reach the scheduler host on it. `device="gpu"` selects the GPU
+backend each worker's build has, so one setting serves a cluster with NVIDIA
+and AMD machines.
+
+A cluster across two machines:
+
+```sh
+# on the scheduler machine
+dask scheduler --host <ip> --port 8786
+dask worker tcp://<ip>:8786 --nworkers 1 --nthreads 4
+# on every other machine (ngboost_neo importable, GPU runtime on the library path)
+dask worker tcp://<ip>:8786 --nworkers 1 --nthreads 4
+# then, next to the scheduler
+python tools/lan_dask_test.py tcp://<ip>:8786
+```
+
+## What is not supported
+
+- Python callbacks (custom distributions or scores, other base learners, loss
+  monitors) and `tree_method="exact"`: a clear error is raised.
+- `NGBSurvival` has no Dask class yet (the core supports censored scores in
+  distributed fits; only the front end is missing).
+- The hub is a single point through which all sums pass, and a failed worker
+  ends the fit with an error; there is no recovery.
+- Windows.

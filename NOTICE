@@ -1,0 +1,43 @@
+ngboost-neo
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This project reproduces the behaviour of, and includes code derived from, the
+following works. Their licences apply to the parts named.
+
+NGBoost — https://github.com/stanfordmlgroup/ngboost — Apache License 2.0
+  python/ngboost_neo/ (api.py, ngboost.py, scores.py, manifold.py, helpers.py,
+  learners.py, evaluation.py, distns/*) is derived from the reference
+  implementation at commit bfd2e22; src/boost/ and src/dist/ are C++ ports of
+  its boosting loop and of its distribution scores. tests/python/ is its test
+  suite with the import name changed.
+
+scikit-learn 1.10.0 — https://scikit-learn.org — BSD 3-Clause
+  Copyright (c) 2007-2026 The scikit-learn developers.
+  src/tree/exact/ is a C++ port of the depth-first tree builder, best splitter,
+  dense partitioner, squared-error criterion and sort routines
+  (sklearn/tree/_tree.pyx, _splitter.pyx, _partitioner.pyx, _criterion.pyx,
+  sklearn/utils/_sorting.pyx) and of the xorshift generator
+  (sklearn/utils/_random.pxd). src/tree/tree_model.h mirrors its Node layout.
+
+NumPy 2.5.5 — https://numpy.org — BSD 3-Clause
+  Copyright (c) 2005-2025, NumPy Developers.
+  src/rng/mt19937.{h,cc} is a port of the MT19937 generator and of the legacy
+  RandomState routines (numpy/random/src/mt19937, distributions.c, mtrand.pyx);
+  the Mersenne Twister itself is Copyright (c) 1997-2002 Makoto Matsumoto and
+  Takuji Nishimura. src/numerics/reduce.h is a port of the pairwise summation
+  in numpy/_core/src/umath/loops_utils.h.src. src/numerics/lapack.cc follows
+  the call sequences of numpy/linalg/umath_linalg.cpp and
+  numpy/_core/src/umath/matmul.c.src.
+
+SciPy 1.18.1 and xsf — https://scipy.org — BSD 3-Clause
+  Copyright (c) 2001-2002 Enthought, Inc. 2003, SciPy Developers.
+  Copyright (c) 2024, SciPy (xsf).
+  third_party/xsf/ is an unmodified copy of the xsf special-function library
+  (with its own LICENSE and LICENSES_bundled.txt). src/dist/scipy_compat.h
+  restates parts of scipy/stats/_distn_infrastructure.py and
+  _continuous_distns.py.
+
+XGBoost — https://github.com/dmlc/xgboost — Apache License 2.0
+  No code is copied. The device parameter, the histogram tree method, the
+  integer (fixed-point) histograms on GPU and the one-worker-per-device
+  distributed layout follow its design.

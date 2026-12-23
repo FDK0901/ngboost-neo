@@ -1,0 +1,36 @@
+# Pinned reference environment: the oracle that ngboost-neo is compared against.
+# `uv sync` here builds .venv with the Python reference NGBoost at a fixed commit
+# and the exact NumPy / SciPy / scikit-learn / SymPy wheels named in uv.lock.
+[project]
+name = "ngboost-neo-refenv"
+version = "0"
+description = "Pinned oracle environment for ngboost-neo parity tests"
+requires-python = "==3.13.*"
+dependencies = [
+    "ngboost",
+    "scikit-learn==1.10.0",
+    "numpy",
+    "scipy",
+    "sympy",
+    "pandas",
+    "pytest",
+    "hypothesis",
+    "skops",
+    "shap",
+    "threadpoolctl",
+    "cmake",
+    "dask[array,dataframe]",
+    "distributed",
+    "mlx; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "nanobind>=3.1.0",
+    "scikit-build-core>=1.2.1",
+    "ninja>=1.13.2",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+# The reference at commit bfd2e22 ("Fix the starting fit of Cauchy and
+# CauchyFixedVar (#450)"), as an archive so that machines without git can sync.
+ngboost = { url = "https://github.com/stanfordmlgroup/ngboost/archive/bfd2e22461fb4619d66b619dd489249d611cca42.tar.gz" }

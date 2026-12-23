@@ -1,0 +1,61 @@
+# How the exact mode reproduces the reference bit for bit
+
+The Python reference is NumPy, SciPy and scikit-learn code. Its results depend
+on the order of every floating-point operation and of every random draw, and on
+the numerical libraries underneath. `tree_method="exact"` matches each of them.
+
+| Ingredient | What the reference uses | How ngboost-neo matches it |
+|---|---|---|
+| Row / column subsamples, tree seeds | NumPy's legacy `RandomState` | `src/rng/mt19937.*`: MT19937, masked rejection for bounded integers, the legacy shuffle. The estimator's `RandomState` is handed to the core and written back, so `partial_fit` continues the same stream. |
+| Trees | `sklearn.tree.DecisionTreeRegressor` | `src/tree/exact/`: a port of scikit-learn 1.10.0's builder, splitter, partitioner, criterion and its (unstable) introsort, with the same xorshift feature order. Features are visited in scikit-learn's random order and the first of two equal splits wins, as there. |
+| Fused multiply-adds | Whatever the wheel's compiler emitted | Our code is compiled with `-ffp-contract=off`; `ngb::madd` fuses at exactly the places the arm64 scikit-learn wheel does (found by disassembly) and nowhere on x86-64. |
+| Sums and means | NumPy's pairwise summation | `src/numerics/reduce.h`, a port. |
+| `exp`, `log`, `pow`, ... | the platform libm (checked: NumPy equals libm for these on both platforms; `tanh` does not and is not used) | libm. |
+| Special functions | SciPy's `xsf` | `third_party/xsf`, the same source, compiled with the contraction setting of the SciPy wheel. |
+| `scipy.stats` densities | Python code in SciPy | `src/dist/scipy_compat.h`: the same formulas in the same order, including what SciPy returns outside a distribution's support. |
+| Natural gradient | `np.linalg.solve`, falling back to `np.linalg.pinv` | The same LAPACK NumPy calls: Accelerate on macOS; on Linux the OpenBLAS inside the NumPy wheel, located and bound at import. A different LAPACK build differs in the last bit even for a 1×1 system. |
+
+## Making it fast without changing the result
+
+scikit-learn sorts every feature again at every node. Three observations let the
+exact builder avoid most of that work and use all cores while producing the same
+bytes:
+
+1. The order in which features are drawn at a node depends only on which
+   features are constant there, so it can be replayed up front.
+2. A feature whose values are all different has one possible sorted order, so
+   it can be scanned from an order computed once per data set, in parallel with
+   the others.
+3. A feature with repeated or missing values depends on the order left by the
+   feature drawn before it. Those are sorted with scikit-learn's own algorithm,
+   in chains that start from a known order; chains are independent and run in
+   parallel, and the sort recurses on both sides of a partition at once.
+
+`tests/parity/test_tree.py` checks every combination (with and without the
+presorted orders, 1 and 8 threads) against scikit-learn.
+
+## What the promise depends on
+
+- The same versions of NumPy, SciPy and scikit-learn in both runs, and the same
+  machine: the reference itself is not reproducible across CPU architectures.
+- A base learner the native tree covers: `DecisionTreeRegressor` with
+  `criterion="squared_error"`, `splitter="best"` and default `max_features`,
+  `max_leaf_nodes`, `ccp_alpha`, `monotonic_cst` (free: `max_depth`,
+  `min_samples_split`, `min_samples_leaf`, `min_weight_fraction_leaf`,
+  `min_impurity_decrease`, `random_state`). Anything else is fitted by
+  scikit-learn itself through the callback path, which is exact by
+  construction.
+- An unmodified built-in distribution. A subclass, a patched method or a custom
+  score sends the fit down the callback path (still exact, slower).
+
+`estimator._state().report` says what a fit ran natively.
+
+## Known gaps
+
+- A user-supplied base learner whose `predict` returns float32 (XGBoost's
+  scikit-learn wrapper does): the reference then scales its predictions in
+  single precision, while the callback path here converts them to float64
+  first. Such fits agree to float32 rounding, not bit for bit.
+- Machines with AVX-512: NumPy uses its own vector `exp` and `log` there, which
+  the kernels do not reproduce. Not tested.
+- Windows: not built or tested.

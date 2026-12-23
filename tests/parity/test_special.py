@@ -1,0 +1,79 @@
+"""Vendored xsf must return the bits scipy.special returns on this platform."""
+import numpy as np
+import pytest
+import scipy.special as sc
+
+from ngboost_neo import _core
+
+from parity_utils import stable_seed
+
+N = 400_000
+
+
+def _check(name, got, expect):
+    got = np.asarray(got)
+    expect = np.asarray(expect, dtype=np.float64)
+    both_nan = np.isnan(got) & np.isnan(expect)
+    bad = (got.view(np.uint64) != expect.view(np.uint64)) & ~both_nan
+    assert not bad.any(), f"{name}: {int(bad.sum())} of {bad.size} values differ"
+
+
+def _inputs(kind, rng):
+    if kind == "real":
+        return np.concatenate([rng.randn(N) * 3, rng.uniform(-40, 40, N), rng.randn(N) * 1e-6,
+                               [0.0, -0.0, np.inf, -np.inf, np.nan, 1e300, -1e300]])
+    if kind == "positive":
+        return np.concatenate([np.exp(rng.uniform(-30, 30, N)), rng.uniform(0, 5, N), rng.uniform(1, 200, N),
+                               [0.0, 1.0, 2.0, 0.5, np.inf, np.nan, 1e-300, 171.0, 172.0]])
+    if kind == "any":
+        return np.concatenate([rng.uniform(-60, 60, N), np.exp(rng.uniform(-30, 30, N)), -np.exp(rng.uniform(-30, 5, N)),
+                               np.arange(-30.0, 31.0), [np.inf, -np.inf, np.nan]])
+    raise ValueError(kind)
+
+
+@pytest.mark.parametrize("name,kind", [
+    ("ndtr", "real"), ("log_ndtr", "real"), ("erf", "real"), ("erfc", "real"),
+    ("expit", "real"), ("log_expit", "real"),
+    ("gamma", "any"), ("gammaln", "any"), ("loggamma", "any"), ("digamma", "any"),
+])
+def test_unary(name, kind):
+    rng = np.random.RandomState(stable_seed(name))
+    x = _inputs(kind, rng)
+    with np.errstate(all="ignore"):
+        expect = getattr(sc, name)(x)
+    _check(name, _core.special_apply(name, x, None), expect)
+
+
+def test_log1p_is_scipys_not_libms():
+    rng = np.random.RandomState(4)
+    x = np.concatenate([rng.uniform(-0.999, 60, N), rng.randn(N) * 1e-7, [-1.0, 0.0, np.inf, np.nan, -2.0]])
+    with np.errstate(all="ignore"):
+        _check("log1p", _core.special_apply("log1p", x, None), sc.log1p(x))
+
+
+@pytest.mark.parametrize("name", ["zeta", "betaln", "xlogy", "xlog1py"])
+def test_binary(name):
+    rng = np.random.RandomState(stable_seed(name))
+    if name == "zeta":
+        a = np.concatenate([np.full(N, 2.0), rng.uniform(1.01, 12, N)])
+        b = np.concatenate([np.exp(rng.uniform(-20, 12, N)), np.exp(rng.uniform(-5, 8, N))])
+    elif name == "betaln":
+        a = np.exp(rng.uniform(-12, 12, 2 * N))
+        b = np.exp(rng.uniform(-12, 12, 2 * N))
+    else:
+        a = np.concatenate([rng.randn(N) * 10, np.zeros(1000), rng.uniform(0, 50, N)])
+        b = np.concatenate([np.exp(rng.uniform(-40, 40, N)), rng.uniform(-1, 1, 1000), rng.uniform(-0.99, 30, N)])
+    with np.errstate(all="ignore"):
+        expect = getattr(sc, name)(a, b)
+    _check(name, _core.special_apply(name, np.ascontiguousarray(a), np.ascontiguousarray(b)), expect)
+
+
+def test_polygamma_one_is_zeta_two():
+    """scipy.special.polygamma(1, x) is (-1.0)**2 * gamma(2.0) * zeta(2, x)."""
+    rng = np.random.RandomState(0)
+    x = np.exp(rng.uniform(-20, 12, N))
+    expect = sc.polygamma(1, x)
+    got = np.asarray(_core.special_apply("zeta", np.full(N, 2.0), x))
+    got = ((-1.0) ** 2 * sc.gamma(2.0)) * got
+    _check("polygamma(1, x)", got, expect)
+    assert (-1.0) ** 2 * sc.gamma(2.0) == 1.0

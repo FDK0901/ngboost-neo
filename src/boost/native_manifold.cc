@@ -1,0 +1,156 @@
+#include "boost/native_manifold.h"
+
+#include <algorithm>
+#include <cstring>
+#include <mutex>
+
+#include "core/parallel.h"
+#include "numerics/lapack.h"
+#include "numerics/reduce.h"
+
+namespace ngb {
+
+namespace {
+constexpr intp kRowChunk = 4096;
+}
+
+void SolveRows(const double* metric, double* grad, intp n, intp k, int n_threads,
+               std::vector<intp>* singular, bool exact) {
+  std::mutex mu;
+  const int threads = (exact && !lapack::ParallelCallsScale()) ? 1 : n_threads;
+  ParallelFor(n, threads, kRowChunk, [&](intp b, intp e) {
+    std::vector<double> a(static_cast<size_t>(k * k));
+    std::vector<intp> ipiv(static_cast<size_t>(k));
+    std::vector<intp> bad;
+    for (intp i = b; i < e; i++) {
+      const double* mi = metric + i * k * k;
+      // NumPy hands LAPACK the matrix in column-major order.
+      for (intp r = 0; r < k; r++)
+        for (intp c = 0; c < k; c++) a[static_cast<size_t>(r + c * k)] = mi[r * k + c];
+      const intp info = exact ? lapack::Gesv(k, a.data(), grad + i * k, ipiv.data())
+                              : lapack::GenericGesv(k, a.data(), grad + i * k, ipiv.data());
+      if (info != 0) bad.push_back(i);
+    }
+    if (!bad.empty()) {
+      std::lock_guard<std::mutex> lock(mu);
+      singular->insert(singular->end(), bad.begin(), bad.end());
+    }
+  });
+  std::sort(singular->begin(), singular->end());
+}
+
+void NaturalGradient(const double* metric, double* grad, intp n, intp k, int n_threads, bool exact) {
+  std::vector<intp> singular;
+  SolveRows(metric, grad, n, k, n_threads, &singular, exact);
+  if (singular.empty()) return;
+  // A singular matrix leaves the right-hand side untouched (dgesv does not
+  // solve, and the self-contained solver checks before it substitutes), so
+  // grad still holds the raw gradient for these rows.
+  std::vector<double> x(static_cast<size_t>(k));
+  for (intp i : singular) {
+    const intp info = exact ? lapack::PinvApply(k, metric + i * k * k, grad + i * k, x.data())
+                            : lapack::GenericPinvApply(k, metric + i * k * k, grad + i * k, x.data());
+    if (info != 0) throw LinAlgError("SVD did not converge");
+    std::memcpy(grad + i * k, x.data(), sizeof(double) * static_cast<size_t>(k));
+  }
+}
+
+void NativeManifold::SetTargets(int token, const TargetStore& t) {
+  if (static_cast<size_t>(token) >= targets_.size()) targets_.resize(static_cast<size_t>(token) + 1);
+  targets_[static_cast<size_t>(token)] = t;
+}
+
+void NativeManifold::Gather(const DataRef& data, const RowSet& rows, Gathered* g) const {
+  const TargetStore& s = targets_.at(static_cast<size_t>(data.token));
+  g->t.y_dim = s.y_dim;
+  if (rows.idx == nullptr) {
+    g->t.y = s.y;
+    g->t.label = s.label;
+    g->t.event = s.event;
+    return;
+  }
+  if (s.y != nullptr) {
+    g->y.resize(static_cast<size_t>(rows.n * s.y_dim));
+    for (intp i = 0; i < rows.n; i++)
+      std::memcpy(g->y.data() + i * s.y_dim, s.y + rows.idx[i] * s.y_dim,
+                  sizeof(double) * static_cast<size_t>(s.y_dim));
+    g->t.y = g->y.data();
+  }
+  if (s.label != nullptr) {
+    g->label.resize(static_cast<size_t>(rows.n));
+    for (intp i = 0; i < rows.n; i++) g->label[static_cast<size_t>(i)] = s.label[rows.idx[i]];
+    g->t.label = g->label.data();
+  }
+  if (s.event != nullptr) {
+    g->event.resize(static_cast<size_t>(rows.n));
+    for (intp i = 0; i < rows.n; i++) g->event[static_cast<size_t>(i)] = s.event[rows.idx[i]];
+    g->t.event = g->event.data();
+  }
+}
+
+namespace {
+
+// A view of the targets for the row range [b, e).
+Targets Slice(const Targets& t, intp b) {
+  Targets s = t;
+  if (t.y != nullptr) s.y = t.y + b * t.y_dim;
+  if (t.label != nullptr) s.label = t.label + b;
+  if (t.event != nullptr) s.event = t.event + b;
+  return s;
+}
+
+}  // namespace
+
+double NativeManifold::TotalScore(const DataRef& data, const RowSet& rows, const double* params,
+                                  const double* weights) {
+  Gathered g;
+  Gather(data, rows, &g);
+  const intp n = rows.n, k = kernel_->n_params();
+  std::vector<double> score(static_cast<size_t>(n));
+  ParallelFor(n, n_threads_, kRowChunk, [&](intp b, intp e) {
+    kernel_->Score(params + b * k, Slice(g.t, b), e - b, score.data() + b);
+  });
+  if (weights == nullptr) return NpMean(score.data(), n);
+  // np.average: sum(score * w) / sum(w)
+  double scl = NpSum(weights, n);
+  if (scl == 0.0) throw ZeroWeightError();
+  for (intp i = 0; i < n; i++) score[static_cast<size_t>(i)] *= weights[i];
+  return NpSum(score.data(), n) / scl;
+}
+
+void NativeManifold::ScoreSums(const DataRef& data, const RowSet& rows, const double* params,
+                               const double* weights, double* num, double* den) {
+  Gathered g;
+  Gather(data, rows, &g);
+  const intp n = rows.n, k = kernel_->n_params();
+  std::vector<double> score(static_cast<size_t>(n));
+  ParallelFor(n, n_threads_, kRowChunk, [&](intp b, intp e) {
+    kernel_->Score(params + b * k, Slice(g.t, b), e - b, score.data() + b);
+  });
+  if (weights == nullptr) {
+    *num = NpSum(score.data(), n);
+    *den = static_cast<double>(n);
+    return;
+  }
+  for (intp i = 0; i < n; i++) score[static_cast<size_t>(i)] *= weights[i];
+  *num = NpSum(score.data(), n);
+  *den = NpSum(weights, n);
+}
+
+void NativeManifold::Grad(const DataRef& data, const RowSet& rows, const double* params,
+                          bool natural, double* out) {
+  Gathered g;
+  Gather(data, rows, &g);
+  const intp n = rows.n, k = kernel_->n_params();
+  ParallelFor(n, n_threads_, kRowChunk, [&](intp b, intp e) {
+    kernel_->DScore(params + b * k, Slice(g.t, b), e - b, out + b * k);
+  });
+  if (!natural) return;
+  std::vector<double> metric(static_cast<size_t>(n * k * k));
+  ParallelFor(n, n_threads_, kRowChunk, [&](intp b, intp e) {
+    kernel_->Metric(params + b * k, e - b, metric.data() + b * k * k);
+  });
+  NaturalGradient(metric.data(), out, n, k, n_threads_, exact_);
+}
+
+}  // namespace ngb

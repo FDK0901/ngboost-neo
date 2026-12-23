@@ -1,0 +1,31 @@
+# OS / editors
+.DS_Store
+.idea/
+.vscode/
+
+# build outputs
+build*/
+_skbuild/
+dist/
+*.egg-info/
+*.so
+*.dylib
+*.o
+*.a
+compile_commands.json
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.hypothesis/
+
+# tools installed next to the tree on test machines
+.tools/
+
+# local indexes
+.codegraph/
+
+# third-party papers and slides kept locally for reference (not ours to redistribute)
+docs/*.pdf

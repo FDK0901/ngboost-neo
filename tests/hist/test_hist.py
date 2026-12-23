@@ -1,0 +1,261 @@
+"""Histogram mode: determinism, agreement with the exact trees where the bins
+lose nothing, and statistical parity with the Python reference."""
+import warnings
+
+import numpy as np
+import pytest
+from sklearn.datasets import fetch_california_housing, load_breast_cancer, load_diabetes
+from sklearn.model_selection import train_test_split
+
+import ngboost
+import ngboost.distns as RD
+import ngboost.scores as RS
+import ngboost_neo
+import ngboost_neo.distns as ND
+import ngboost_neo.scores as NS
+
+from parity_utils import tree_state
+
+warnings.filterwarnings("ignore")
+
+
+def model_bytes(m, X):
+    parts = [np.asarray(m.scalings, dtype=np.float64).tobytes(), m.pred_param(X).tobytes()]
+    for row in m.base_models:
+        for est in row:
+            parts.extend(tree_state(est)[:2])
+    return b"".join(parts)
+
+
+@pytest.fixture(scope="module")
+def diabetes():
+    return load_diabetes(return_X_y=True)
+
+
+def test_fit_does_not_depend_on_thread_count(diabetes, device):
+    X, y = diabetes
+    rng = np.random.RandomState(0)
+    Xb = np.vstack([X + rng.randn(*X.shape) * 0.01 for _ in range(40)])  # 17680 rows
+    yb = np.concatenate([y + rng.randn(len(y)) for _ in range(40)])
+    kw = dict(n_estimators=15, verbose=False, random_state=3, tree_method="hist", device=device,
+              minibatch_frac=0.7, col_sample=0.8)
+    ref = None
+    for n_jobs in (1, 2, 5, None):
+        m = ngboost_neo.NGBRegressor(n_jobs=n_jobs, **kw).fit(Xb, yb)
+        assert m._state().report["tree_method"] == "hist"
+        b = model_bytes(m, Xb)
+        ref = b if ref is None else ref
+        assert b == ref, f"hist fit changed with n_jobs={n_jobs}"
+
+
+def test_same_splits_as_exact_when_bins_lose_nothing(device):
+    """With at most 255 distinct values per feature every exact split is a bin
+    boundary, so the two modes must choose the same partitions."""
+    rng = np.random.RandomState(1)
+    n = 3000
+    X = rng.randint(0, 40, size=(n, 6)).astype(float)
+    y = X[:, 0] - 2 * (X[:, 1] > 20) + 0.1 * X[:, 2] * X[:, 3] / 40 + rng.randn(n)
+    kw = dict(n_estimators=40, verbose=False, random_state=0, learning_rate=0.05)
+    exact = ngboost_neo.NGBRegressor(**kw).fit(X, y)
+    hist = ngboost_neo.NGBRegressor(tree_method="hist", device=device, **kw).fit(X, y)
+    pe, ph = exact.pred_param(X), hist.pred_param(X)
+    # same partitions give the same leaf means up to rounding in a different order
+    np.testing.assert_allclose(ph, pe, rtol=1e-6, atol=1e-8)
+    for re_, rh in zip(exact.base_models[:5], hist.base_models[:5]):
+        for te, th in zip(re_, rh):
+            ne, nh = te.tree_.node_count, th.tree_.node_count
+            assert ne == nh
+            assert sorted(te.tree_.n_node_samples) == sorted(th.tree_.n_node_samples)
+
+
+def test_missing_values_weights_and_small_leaves(device):
+    rng = np.random.RandomState(2)
+    n = 4000
+    X = rng.randn(n, 5)
+    X[rng.rand(n, 5) < 0.15] = np.nan
+    y = np.nan_to_num(X[:, 0]) * 2 + np.isnan(X[:, 1]) * 3.0 + rng.randn(n) * 0.3
+    w = rng.rand(n) + 0.1
+    w[:200] = 0.0
+    from sklearn.tree import DecisionTreeRegressor
+
+    m = ngboost_neo.NGBRegressor(
+        n_estimators=150, verbose=False, random_state=0, learning_rate=0.1, tree_method="hist",
+        device=device, Base=DecisionTreeRegressor(max_depth=4, min_samples_leaf=25),
+    ).fit(X, y, sample_weight=w)
+    for row in m.base_models[:10]:
+        for est in row:
+            t = est.tree_
+            leaves = t.children_left == -1
+            assert t.n_node_samples[leaves].min() >= 25
+            assert t.max_depth <= 4
+            # the tree object is a valid scikit-learn tree: predicting through it agrees
+            Xs = X[:50][:, m.col_idxs[0]]
+            np.testing.assert_array_equal(est.predict(Xs), t.predict(Xs.astype(np.float32)).ravel())
+    pred = m.predict(X)
+    assert np.isfinite(pred).all()
+    # the indicator "feature 1 is missing" is learnable only through the missing direction
+    assert np.corrcoef(pred, y)[0, 1] > 0.97
+
+
+def test_validation_early_stopping_and_partial_fit(diabetes, device):
+    X, y = diabetes
+    m = ngboost_neo.NGBRegressor(n_estimators=400, verbose=False, random_state=0, learning_rate=0.1,
+                                 tree_method="hist", device=device, early_stopping_rounds=10)
+    m.fit(X[:330], y[:330], X_val=X[330:], Y_val=y[330:])
+    assert len(m.base_models) < 400
+    assert m.best_val_loss_itr is not None
+    before = len(m.base_models)
+    m.set_params(n_estimators=5, early_stopping_rounds=None)
+    m.partial_fit(X[:330], y[:330])
+    assert len(m.base_models) == before + 5
+
+
+def test_hist_requires_bounded_depth(diabetes):
+    from sklearn.tree import DecisionTreeRegressor
+
+    X, y = diabetes
+    with pytest.raises(ValueError, match="max_depth"):
+        ngboost_neo.NGBRegressor(tree_method="hist", verbose=False, Base=DecisionTreeRegressor()).fit(X, y)
+    with pytest.raises(ValueError, match="max_bin"):
+        ngboost_neo.NGBRegressor(tree_method="hist", verbose=False, max_bin=1000).fit(X, y)
+
+
+# ---------------------------------------------------------------------------
+# Statistical parity with the Python reference (plan: at least 10 seeds; the
+# mean difference must be within one standard error of the reference's scores).
+# ---------------------------------------------------------------------------
+
+SEEDS = range(10)
+
+
+def _regression_scores(model, Xte, yte, crps):
+    d = model.pred_dist(Xte)
+    nll = float(-d.logpdf(yte).mean())
+    if not crps:
+        return nll
+    z = (yte - d.loc) / d.scale
+    from scipy.stats import norm
+
+    return float(np.mean(d.scale * (z * (2 * norm.cdf(z) - 1) + 2 * norm.pdf(z) - 1 / np.sqrt(np.pi))))
+
+
+def _check_parity(name, ref_scores, hist_scores):
+    ref_scores, hist_scores = np.asarray(ref_scores), np.asarray(hist_scores)
+    diff = hist_scores - ref_scores
+    se = ref_scores.std(ddof=1) / np.sqrt(len(ref_scores))
+    print(f"\n{name}: reference {ref_scores.mean():.4f} (SE {se:.4f})  hist {hist_scores.mean():.4f}  "
+          f"mean difference {diff.mean():+.4f}")
+    assert abs(diff.mean()) <= se, (
+        f"{name}: hist differs from the reference by {diff.mean():+.4f}, more than one "
+        f"standard error ({se:.4f})"
+    )
+
+
+@pytest.mark.parametrize("score", ["LogScore", "CRPScore"])
+def test_statistical_parity_regression_diabetes(diabetes, device, score):
+    X, y = diabetes
+    ref_s, hist_s = [], []
+    for seed in SEEDS:
+        Xtr, Xte, ytr, yte = train_test_split(X, y, test_size=0.2, random_state=seed)
+        kw = dict(n_estimators=300, verbose=False, random_state=seed)
+        r = ngboost.NGBRegressor(Score=getattr(RS, score), **kw).fit(Xtr, ytr)
+        h = ngboost_neo.NGBRegressor(Score=getattr(NS, score), tree_method="hist", device=device, **kw).fit(Xtr, ytr)
+        ref_s.append(_regression_scores(r, Xte, yte, score == "CRPScore"))
+        hist_s.append(_regression_scores(h, Xte, yte, score == "CRPScore"))
+    _check_parity(f"diabetes {score}", ref_s, hist_s)
+
+
+def test_statistical_parity_regression_california(device):
+    X, y = fetch_california_housing(return_X_y=True)
+    rng = np.random.RandomState(0)
+    keep = rng.choice(len(y), 5000, replace=False)
+    X, y = X[keep], y[keep]
+    ref_s, hist_s = [], []
+    for seed in SEEDS:
+        Xtr, Xte, ytr, yte = train_test_split(X, y, test_size=0.2, random_state=seed)
+        kw = dict(n_estimators=200, verbose=False, random_state=seed, learning_rate=0.05)
+        r = ngboost.NGBRegressor(**kw).fit(Xtr, ytr)
+        h = ngboost_neo.NGBRegressor(tree_method="hist", device=device, **kw).fit(Xtr, ytr)
+        ref_s.append(_regression_scores(r, Xte, yte, False))
+        hist_s.append(_regression_scores(h, Xte, yte, False))
+    _check_parity("california housing LogScore", ref_s, hist_s)
+
+
+def test_statistical_parity_classification_breast_cancer(device):
+    X, y = load_breast_cancer(return_X_y=True)
+    ref_s, hist_s = [], []
+    for seed in SEEDS:
+        Xtr, Xte, ytr, yte = train_test_split(X, y, test_size=0.2, random_state=seed)
+        kw = dict(n_estimators=200, verbose=False, random_state=seed)
+        r = ngboost.NGBClassifier(Dist=RD.Bernoulli, **kw).fit(Xtr, ytr)
+        h = ngboost_neo.NGBClassifier(Dist=ND.Bernoulli, tree_method="hist", device=device, **kw).fit(Xtr, ytr)
+        for m, out in ((r, ref_s), (h, hist_s)):
+            p = np.clip(m.predict_proba(Xte)[np.arange(len(yte)), yte], 1e-12, 1.0)
+            out.append(float(-np.log(p).mean()))
+    _check_parity("breast cancer log loss", ref_s, hist_s)
+
+
+def test_statistical_parity_survival(device):
+    X, y = load_diabetes(return_X_y=True)
+    T = y / y.mean()
+    rng = np.random.RandomState(0)
+    E = rng.rand(len(T)) > 0.25
+    ref_s, hist_s = [], []
+    for seed in SEEDS:
+        Xtr, Xte, Ttr, Tte, Etr, Ete = train_test_split(X, T, E, test_size=0.2, random_state=seed)
+        kw = dict(n_estimators=200, verbose=False, random_state=seed)
+        r = ngboost.NGBSurvival(Dist=RD.LogNormal, **kw).fit(Xtr, Ttr, Etr)
+        h = ngboost_neo.NGBSurvival(Dist=ND.LogNormal, tree_method="hist", device=device, **kw).fit(Xtr, Ttr, Etr)
+        ref_s.append(-r.score(Xte, Tte, Ete))
+        hist_s.append(-h.score(Xte, Tte, Ete))
+    _check_parity("survival LogNormal censored NLL", ref_s, hist_s)
+
+
+# ---------------------------------------------------------------------------
+# Other devices: histograms are integer sums, so a GPU must build exactly the
+# trees the CPU builds.
+# ---------------------------------------------------------------------------
+
+
+def _require(device):
+    from ngboost_neo import _core
+
+    info = _core.device_info(device)
+    if info["problem"]:
+        pytest.skip(f"device {device!r} is not usable here: {info['problem']}")
+
+
+@pytest.mark.parametrize("kw", [
+    dict(),
+    dict(minibatch_frac=0.6, col_sample=0.7),
+    dict(Dist="LogNormal"),
+    dict(weights=True),
+    dict(depth=5, min_samples_leaf=7),
+], ids=["plain", "subsampled", "lognormal", "weighted", "deeper"])
+def test_device_builds_the_same_model_as_cpu(device, kw):
+    if device == "cpu":
+        pytest.skip("compares another device with the CPU")
+    _require(device)
+    from sklearn.tree import DecisionTreeRegressor
+
+    kw = dict(kw)
+    rng = np.random.RandomState(4)
+    n = 30000
+    X = rng.randn(n, 12)
+    X[rng.rand(n, 12) < 0.05] = np.nan
+    X[:, 3] = np.round(np.nan_to_num(X[:, 3]), 1)
+    y = np.nan_to_num(X[:, 0]) * 2 + np.sin(np.nan_to_num(X[:, 1]) * 3) + rng.randn(n) * 0.5
+    w = (rng.rand(n) + 0.1) if kw.pop("weights", False) else None
+    if w is not None:
+        w[:500] = 0.0
+    dist_name = kw.pop("Dist", "Normal")
+    if dist_name == "LogNormal":
+        y = np.exp(y / 4)
+    depth = kw.pop("depth", 3)
+    msl = kw.pop("min_samples_leaf", 1)
+    common = dict(n_estimators=25, verbose=False, random_state=2, learning_rate=0.1, tree_method="hist",
+                  Dist=getattr(ND, dist_name), Base=DecisionTreeRegressor(max_depth=depth, min_samples_leaf=msl), **kw)
+    cpu = ngboost_neo.NGBRegressor(device="cpu", **common).fit(X, y, sample_weight=w)
+    dev = ngboost_neo.NGBRegressor(device=device, **common).fit(X, y, sample_weight=w)
+    assert dev._state().report["device"].startswith(device.split(":")[0])
+    assert model_bytes(dev, X) == model_bytes(cpu, X), f"{device} built a different model than cpu"

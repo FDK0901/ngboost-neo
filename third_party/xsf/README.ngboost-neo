@@ -1,0 +1,5 @@
+xsf: special function library of SciPy (https://github.com/scipy/xsf), BSD-3-Clause.
+Snapshot of subprojects/xsf/include from the SciPy 1.18.1 source distribution
+(sha256 of the sdist starts with 52c4b7422442aba9), unmodified. ngboost-neo uses it so
+that its distribution kernels evaluate scipy.special functions with the same code
+SciPy does.

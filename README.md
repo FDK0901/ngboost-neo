@@ -1,0 +1,129 @@
+# ngboost-neo
+
+NGBoost — natural gradient boosting for probabilistic prediction
+([Duan et al., 2019](https://arxiv.org/abs/1910.03225)) — with a C++ core. It keeps the
+classes and behaviour of the [Python reference](https://github.com/stanfordmlgroup/ngboost)
+and adds multi-core, GPU and distributed training with an XGBoost-style
+`device` parameter.
+
+```python
+from ngboost_neo import NGBRegressor
+
+model = NGBRegressor().fit(X, y)            # same model as the reference, bit for bit
+dist = model.pred_dist(X_test)              # dist.loc, dist.scale, dist.logpdf(...)
+
+fast = NGBRegressor(tree_method="hist").fit(X, y)                 # histogram trees, all cores
+gpu = NGBRegressor(device="cuda").fit(X, y)                       # or "rocm", "mlx", "gpu"
+```
+
+## Two tree methods
+
+| `tree_method` | Where | What it guarantees |
+|---|---|---|
+| `"exact"` (what `"auto"` means on `device="cpu"`) | CPU | The same model as the Python reference with the same `random_state`: identical trees, step sizes, losses and predictions, byte for byte, on the same machine and library versions. |
+| `"hist"` (what `"auto"` means on any other device) | CPU, CUDA, ROCm, MLX, distributed | Statistically equivalent to the reference (held-out scores within one standard error over 10 seeds on the test datasets), and much faster. The model does not depend on the thread count, the device or the number of workers. |
+
+`device` is `"cpu"` (default), `"cuda"`, `"cuda:N"`, `"rocm"`, `"rocm:N"`, `"mlx"`,
+or `"gpu"` for whichever GPU backend the build has. A device the build or the
+machine does not have falls back to the CPU with a warning.
+
+## What "bit for bit" covers
+
+Verified by `tests/parity` (549 tests) against the reference at commit `bfd2e22`
+with NumPy 2.5.5, SciPy 1.18.1 and scikit-learn 1.10.0, on macOS arm64 and on
+Linux x86-64 (two machines):
+
+- every built-in distribution with a closed-form metric, for `LogScore` and,
+  where the reference has it, `CRPScore`: Normal, NormalFixedVar,
+  NormalFixedMean, LogNormal, Exponential (both with censoring), Laplace, T,
+  TFixedDf, TFixedDfFixedVar, Cauchy, CauchyFixedVar, HalfNormal, Gamma,
+  Weibull, Poisson, Bernoulli / k_categorical, MultivariateNormal, Beta,
+  BetaBernoulli;
+- regression, classification and survival; `minibatch_frac`, `col_sample`,
+  sample weights, validation sets, early stopping, the automatic validation
+  split, `partial_fit`, missing values, tree hyper-parameters, any `n_jobs`.
+
+Not covered: BetaBinomial, BetaBinomialEstN, LogitNormal and NegativeBinomial
+estimate their metric by Monte Carlo from NumPy's *global* random state in the
+reference. The port makes the same draws in the same order, so with that state
+seeded alike the fits are identical too (tested), but an unseeded fit is not
+reproducible in either implementation.
+
+See [docs/parity.md](docs/parity.md) for how this is achieved and what it
+depends on.
+
+## What runs where
+
+- The boosting loop, the tree builders and the scores of the distributions
+  listed above (except MultivariateNormal, Beta and BetaBernoulli) run in C++.
+- Anything user-supplied — another scikit-learn regressor as `Base`, a custom
+  or SymPy-built distribution, a custom score, a loss monitor — is called back
+  from the same loop with the reference's semantics. MultivariateNormal, Beta
+  and BetaBernoulli currently take this path as well.
+- On a GPU (`cuda`, `rocm`, `mlx`) the histograms of the trees are built on
+  the device. Scores, gradients and the line search still run on the CPU; see
+  [docs/benchmarks.md](docs/benchmarks.md) for what that means for speed.
+
+`model.base_models` holds real `sklearn.tree.DecisionTreeRegressor` objects
+(created on first access), so SHAP's `TreeExplainer`, pickling, `skops` and
+`feature_importances_` work as with the reference. `import ngboost` can be made
+to resolve to this package with the optional `ngboost-neo-compat` package
+(`python/ngboost_compat`).
+
+## Distributed training
+
+```python
+from dask.distributed import Client
+from ngboost_neo.dask import DaskNGBRegressor
+
+client = Client(...)                                   # for example one worker per GPU
+model = DaskNGBRegressor(device="gpu").fit(dX, dy)     # dask arrays or dataframes
+```
+
+One worker process per device, joined by a small collective layer (a hub on the
+scheduler sums the workers' histograms and losses). With `minibatch_frac=1.0`
+and up to 2**20 rows the distributed model equals the single-process `hist`
+model. See [docs/distributed.md](docs/distributed.md).
+
+## Building
+
+Requirements: a C++17 compiler, CMake ≥ 3.24, Python ≥ 3.10.
+
+```sh
+pip install .                                          # CPU
+pip install . -C cmake.define.NGB_USE_CUDA=ON          # NVIDIA: needs the CUDA toolkit (nvcc)
+pip install . -C cmake.define.NGB_USE_HIP=ON           # AMD: needs ROCm (hipcc)
+pip install mlx && pip install . -C cmake.define.NGB_USE_MLX=ON   # Apple silicon
+```
+
+For development, `tools/refenv` is a locked environment (`uv sync`) that holds
+the Python reference and the exact library versions the parity tests compare
+against:
+
+```sh
+cd tools/refenv && uv sync && cd ../..
+PATH=$PWD/tools/refenv/.venv/bin:$PATH cmake -S . -B build -G Ninja && cmake --build build
+PYTHONPATH=python tools/refenv/.venv/bin/python -m pytest tests/parity        # bit-for-bit
+PYTHONPATH=python tools/refenv/.venv/bin/python -m pytest tests/hist          # hist, distributed, Dask
+PYTHONPATH=python tools/refenv/.venv/bin/python -m pytest tests/hist --device mlx   # or cuda, rocm
+(cd tests/python && PYTHONPATH=../../python ../../tools/refenv/.venv/bin/python -m pytest . -o addopts="")
+```
+
+`tests/python` is the reference's own test suite with the import name changed.
+Under scikit-learn 1.10.0 two of its tests (loading pickles written by
+scikit-learn < 1.3) fail in the reference itself and fail here in the same way.
+
+## Limits to know about
+
+- `tree_method="exact"` exists on the CPU only, and its bit-for-bit promise is
+  tied to the NumPy / SciPy / scikit-learn versions above; other versions are
+  expected to work but are not verified. Machines with AVX-512 and Windows have
+  not been tested.
+- `tree_method="hist"` needs `max_depth` between 1 and 12 and uses at most 255
+  bins per feature.
+- Distributed fits run natively only: built-in distributions with a native
+  score, tree base learners, no Python callbacks. The targets are brought to
+  the client once to fit the starting parameters.
+- `device="mlx"` supports up to 2**32 feature values (rows × columns).
+
+Licence: Apache-2.0. See [NOTICE](NOTICE) for the works this builds on.

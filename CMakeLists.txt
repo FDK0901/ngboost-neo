@@ -1,0 +1,165 @@
+cmake_minimum_required(VERSION 3.24)
+project(ngboost_neo VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+option(NGB_BUILD_PYTHON "Build the Python extension module" ON)
+option(NGB_BUILD_TESTS "Build the C++ unit tests" OFF)
+option(NGB_USE_CUDA "Build the CUDA backend" OFF)
+option(NGB_USE_HIP "Build the ROCm/HIP backend" OFF)
+option(NGB_USE_MLX "Build the MLX backend" OFF)
+
+# Floating-point contract for our own sources: never let the compiler fuse a
+# multiply and an add on its own. Fusion happens only through ngb::madd(), which
+# reproduces what the reference wheels do on each platform (see ngb/config.h).
+set(NGB_FP_FLAGS -ffp-contract=off -fno-fast-math)
+
+set(NGB_CORE_SOURCES
+  src/core/parallel.cc
+  src/core/device.cc
+  src/collective/communicator.cc
+  src/rng/mt19937.cc
+  src/numerics/lapack.cc
+  src/data/features.cc
+  src/dist/registry.cc
+  src/dist/normal.cc
+  src/dist/survival.cc
+  src/dist/univariate.cc
+  src/dist/categorical.cc
+  src/boost/native_manifold.cc
+  src/boost/tree_learner.cc
+  src/boost/booster.cc
+  src/tree/exact/exact_builder.cc
+  src/tree/exact/exact_index.cc
+  src/tree/hist/binning.cc
+  src/tree/hist/hist_builder.cc
+)
+
+find_package(Threads REQUIRED)
+add_library(ngbcore STATIC ${NGB_CORE_SOURCES})
+target_link_libraries(ngbcore PUBLIC Threads::Threads)
+
+# Vendored upstream numerical code (SciPy's xsf). It has to be compiled the way
+# the reference wheels compile it: clang's default contraction on arm64, where
+# the wheels fuse multiply-adds, and no contraction on x86-64, whose wheels
+# target the baseline instruction set without FMA.
+add_library(ngbspecial OBJECT src/numerics/special.cc)
+target_include_directories(ngbspecial PRIVATE src third_party/xsf/include)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64|ARM64")
+  target_compile_options(ngbspecial PRIVATE -ffp-contract=on -fno-fast-math)
+else()
+  target_compile_options(ngbspecial PRIVATE -ffp-contract=off -fno-fast-math)
+endif()
+target_compile_options(ngbspecial PRIVATE -w)
+target_sources(ngbcore PRIVATE $<TARGET_OBJECTS:ngbspecial>)
+target_include_directories(ngbcore PUBLIC include src)
+target_compile_options(ngbcore PRIVATE ${NGB_FP_FLAGS} -Wall -Wextra)
+if(APPLE)
+  # Same LAPACK NumPy's macOS wheels call (ILP64 symbols of the new interface).
+  target_link_libraries(ngbcore PUBLIC "-framework Accelerate")
+else()
+  target_link_libraries(ngbcore PUBLIC ${CMAKE_DL_LIBS})
+endif()
+
+if(NGB_BUILD_PYTHON OR NGB_USE_MLX)
+  find_package(Python 3.10 COMPONENTS Interpreter Development.Module REQUIRED)
+endif()
+
+# ---- GPU backends -------------------------------------------------------------
+# CUDA and ROCm/HIP share one source (src/backend/gpu); a build has at most one.
+if(NGB_USE_CUDA AND NGB_USE_HIP)
+  message(FATAL_ERROR "NGB_USE_CUDA and NGB_USE_HIP cannot both be ON in one build")
+endif()
+
+if(NGB_USE_CUDA)
+  enable_language(CUDA)
+  add_library(ngbgpu OBJECT src/backend/gpu/gpu_hist.cu)
+  target_include_directories(ngbgpu PRIVATE include src)
+  target_compile_definitions(ngbgpu PRIVATE NGB_USE_CUDA)
+  set_target_properties(ngbgpu PROPERTIES CUDA_STANDARD 17 POSITION_INDEPENDENT_CODE ON)
+  target_sources(ngbcore PRIVATE $<TARGET_OBJECTS:ngbgpu>)
+  target_compile_definitions(ngbcore PUBLIC NGB_USE_CUDA)
+  find_package(CUDAToolkit REQUIRED)
+  target_link_libraries(ngbcore PUBLIC CUDA::cudart)
+endif()
+
+if(NGB_USE_HIP)
+  # hipcc drives the device compiler; calling it directly avoids depending on
+  # CMake's HIP language support being set up on the machine.
+  if(NOT ROCM_PATH)
+    if(DEFINED ENV{ROCM_PATH})
+      set(ROCM_PATH $ENV{ROCM_PATH})
+    else()
+      set(ROCM_PATH /opt/rocm)
+    endif()
+  endif()
+  find_program(NGB_HIPCC hipcc HINTS ${ROCM_PATH}/bin REQUIRED)
+  set(NGB_HIP_OBJECT ${CMAKE_CURRENT_BINARY_DIR}/gpu_hist_hip.o)
+  add_custom_command(
+    OUTPUT ${NGB_HIP_OBJECT}
+    COMMAND ${NGB_HIPCC} -c -O2 -fPIC -std=c++17 -DNGB_USE_HIP
+            -I${CMAKE_SOURCE_DIR}/include -I${CMAKE_SOURCE_DIR}/src
+            -x hip ${CMAKE_SOURCE_DIR}/src/backend/gpu/gpu_hist.cu -o ${NGB_HIP_OBJECT}
+    DEPENDS src/backend/gpu/gpu_hist.cu src/backend/gpu/gpu_compat.h src/tree/hist/hist_device.h
+    COMMENT "Compiling the ROCm/HIP histogram device with hipcc")
+  set_source_files_properties(${NGB_HIP_OBJECT} PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+  target_sources(ngbcore PRIVATE ${NGB_HIP_OBJECT})
+  target_compile_definitions(ngbcore PUBLIC NGB_USE_HIP)
+  find_library(NGB_AMDHIP64 amdhip64 HINTS ${ROCM_PATH}/lib REQUIRED)
+  target_link_libraries(ngbcore PUBLIC ${NGB_AMDHIP64})
+endif()
+
+if(NGB_USE_MLX)
+  # MLX ships its C++ library, headers and CMake package inside its Python
+  # wheel; MLX_ROOT is that package directory (.../site-packages/mlx).
+  if(NOT MLX_ROOT)
+    execute_process(
+      COMMAND "${Python_EXECUTABLE}" -c "import mlx.core, os; print(os.path.dirname(mlx.core.__file__))"
+      OUTPUT_STRIP_TRAILING_WHITESPACE OUTPUT_VARIABLE MLX_ROOT ERROR_QUIET)
+  endif()
+  find_package(MLX CONFIG REQUIRED PATHS "${MLX_ROOT}/share/cmake/MLX" NO_DEFAULT_PATH)
+  add_library(ngbmlx OBJECT src/backend/mlx/mlx_hist.cc)
+  target_include_directories(ngbmlx PRIVATE include src)
+  target_compile_definitions(ngbmlx PRIVATE NGB_USE_MLX)
+  target_compile_features(ngbmlx PRIVATE cxx_std_20)
+  target_compile_options(ngbmlx PRIVATE -w)
+  target_link_libraries(ngbmlx PRIVATE mlx)
+  target_sources(ngbcore PRIVATE $<TARGET_OBJECTS:ngbmlx>)
+  target_compile_definitions(ngbcore PUBLIC NGB_USE_MLX)
+  target_link_libraries(ngbcore PUBLIC mlx)
+  set(NGB_MLX_RPATH "${MLX_ROOT}/lib")
+endif()
+
+if(NGB_BUILD_PYTHON)
+  if(NOT nanobind_DIR)
+    execute_process(
+      COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
+      OUTPUT_STRIP_TRAILING_WHITESPACE OUTPUT_VARIABLE nanobind_ROOT)
+  endif()
+  find_package(nanobind CONFIG REQUIRED)
+  nanobind_add_module(_core NB_STATIC src/python/module.cc)
+  target_link_libraries(_core PRIVATE ngbcore)
+  if(NGB_USE_MLX)
+    # find libmlx.dylib next to the installed mlx package: by absolute path for
+    # a developer build, and relative to this module (site-packages/ngboost_neo)
+    # for an installed one
+    set_target_properties(_core PROPERTIES
+      BUILD_RPATH "${NGB_MLX_RPATH}"
+      INSTALL_RPATH "@loader_path/../mlx/lib")
+  endif()
+  target_compile_options(_core PRIVATE ${NGB_FP_FLAGS})
+  if(NOT SKBUILD)
+    # Developer build: drop the module next to the Python sources.
+    set_target_properties(_core PROPERTIES
+      LIBRARY_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/python/ngboost_neo")
+  else()
+    install(TARGETS _core LIBRARY DESTINATION ngboost_neo)
+  endif()
+endif()
