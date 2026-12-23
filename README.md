@@ -29,7 +29,7 @@ machine does not have falls back to the CPU with a warning.
 
 ## What "bit for bit" covers
 
-Verified by `tests/parity` (549 tests) against the reference at commit `bfd2e22`
+Verified by `tests/parity` (570 tests) against the reference at commit `bfd2e22`
 with NumPy 2.5.5, SciPy 1.18.1 and scikit-learn 1.10.0, on macOS arm64 and on
 Linux x86-64 (two machines):
 
