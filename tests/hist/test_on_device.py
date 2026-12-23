@@ -24,10 +24,6 @@ def _require(device):
 
     if device == "cpu":
         pytest.skip("needs a GPU device")
-    if device.split(":")[0] == "mlx":
-        # Metal has no float64: the MLX device builds the histograms (integers,
-        # so exactly) and leaves the scores to the CPU, which keeps float64
-        pytest.skip("the MLX device keeps scores on the host")
     info = _core.device_info(device)
     if info["problem"]:
         pytest.skip(f"device {device!r} is not usable here: {info['problem']}")
@@ -87,17 +83,30 @@ def _dist(name):
     return getattr(ND, name)
 
 
-# The device's exp / log / lgamma differ from the CPU's in the last bit, and a
+# The device's exp / log / lgamma differ from the CPU's in the last bit (on MLX,
+# whose numbers have 48 bits, in the last few digits), and a
 # formula passes that on multiplied by its condition number. Two of the
 # reference's formulas are badly conditioned: the Fisher information of T's
 # degrees of freedom (a difference of nearly equal trigamma values) and
 # BetaBernoulli's metric (rank one plus 1e-8 on the diagonal).
-RTOL = {"T": 1e-4, "BetaBernoulli": 1e-4}
+RTOL = {"T": 1e-3, "BetaBernoulli": 1e-4}
+
+
+def scored_on_host(dev, cpu, X):
+    """MLX leaves formulas with more than 9 parameters to the host, and then the
+    model is the CPU's, byte for byte."""
+    if not dev._state().report["device"].startswith("mlx") or dev.pred_param(X[:1]).shape[-1] <= 9:
+        return False
+    assert dev._state().report["on_device"] is False
+    assert dev.pred_param(X).tobytes() == cpu.pred_param(X).tobytes()
+    return True
 
 
 def assert_same_model(dev, cpu, X, rtol=1e-7):
     """The same trees (structure and split points), step sizes, and parameters
     that agree to the rounding of the device's elementary functions."""
+    if scored_on_host(dev, cpu, X):
+        return
     assert dev._state().report["on_device"] is True
     assert cpu._state().report["on_device"] is False
     assert len(dev.base_models) == len(cpu.base_models)
@@ -110,7 +119,8 @@ def assert_same_model(dev, cpu, X, rtol=1e-7):
             np.testing.assert_allclose(ta.tree_.value, tb.tree_.value, rtol=rtol, atol=1e-10)
     np.testing.assert_allclose(dev.pred_param(X), cpu.pred_param(X), rtol=rtol, atol=1e-9)
     (key,) = dev.evals_result["train"].keys()
-    np.testing.assert_allclose(dev.evals_result["train"][key], cpu.evals_result["train"][key], rtol=1e-9)
+    np.testing.assert_allclose(dev.evals_result["train"][key], cpu.evals_result["train"][key],
+                               rtol=max(1e-9, rtol * 1e-3), atol=1e-10)
 
 
 COMMON = dict(n_estimators=20, verbose=False, random_state=5, learning_rate=0.1, tree_method="hist")
@@ -227,13 +237,6 @@ def test_minibatches_on_device(device, case):
         kw["minibatch_frac"] = 0.01  # 30 rows per iteration
     dev = cls(device=device, **kw).fit(*args, **fit_kw)
     cpu = cls(device="cpu", **kw).fit(*args, **fit_kw)
-    if case == "tiny_batch":
-        # With 30 rows a line-search comparison can turn on the last bit of a
-        # loss, so the two fits may part ways; they still have to be equally good.
-        assert dev._state().report["on_device"] is True
-        nll = [float(-m.pred_dist(X).logpdf(args[1]).mean()) for m in (dev, cpu)]
-        assert np.isfinite(nll).all() and abs(nll[0] - nll[1]) < 0.05, nll
-        return
     assert_same_model(dev, cpu, X)
 
 
@@ -246,6 +249,10 @@ def test_singular_metric_is_solved_by_the_host(device):
     X = rng.randn(n, 4)
     # Laplace's metric is diag(1 / scale^2, 1): a huge scale makes 1 / scale^2 underflow to 0
     y = X[:, 0] * 1e160 + rng.randn(n) * 1e200
+    if device.split(":")[0] == "mlx":
+        # pairs of float32: 1 / scale^2 underflows from 1e19 on, and targets
+        # beyond 1e30 are left to the host altogether
+        y = X[:, 0] * 1e18 + rng.randn(n) * 1e21
     kw = dict(n_estimators=4, verbose=False, random_state=0, tree_method="hist", Dist=ND.Laplace)
     cpu = ngboost_neo.NGBRegressor(device="cpu", **kw).fit(X, y)
     dev = ngboost_neo.NGBRegressor(device=device, **kw).fit(X, y)

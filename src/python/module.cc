@@ -692,8 +692,21 @@ NB_MODULE(_core, m) {
               set.n = n_rows;
               mf->Grad(train_ref, set, params, natural, grads);
             };
+            ngb::HostScoreSum host_score = [mf, &train_ref, w](const intp* rows, intp n_rows, const double* params) {
+              ngb::RowSet set;
+              set.idx = rows;
+              set.n = n_rows;
+              std::vector<double> wb;
+              if (w != nullptr && rows != nullptr) {
+                wb.resize(static_cast<size_t>(n_rows));
+                for (intp i = 0; i < n_rows; i++) wb[static_cast<size_t>(i)] = w[rows[i]];
+              }
+              double num = 0.0, den = 0.0;
+              mf->ScoreSums(train_ref, set, params, wb.empty() ? w : wb.data(), &num, &den);
+              return num;
+            };
             trainer = hist_context->device->NewTrainer(ks, train.n, targets, w, start.data(),
-                                                       std::move(host_gradient));
+                                                       std::move(host_gradient), std::move(host_score));
           }
           if (c.comm != nullptr) {
             // The two loops exchange different messages, so the workers of a

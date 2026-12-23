@@ -260,3 +260,47 @@ def test_distributed_minibatches_on_device(device):
     # the fit learned something: better than the starting distribution on the training rows
     start = float(np.mean(0.5 * np.log(2 * np.pi * np.var(y)) + 0.5))
     assert float(-models[0].pred_dist(X).logpdf(y).mean()) < start - 0.2
+
+
+_WORKER = """
+import sys, numpy as np, ngboost_neo
+port, rank = int(sys.argv[1]), int(sys.argv[2])
+rng = np.random.RandomState(rank)
+X = rng.randn(20000, 6); y = X[:, 0] + rng.randn(20000)
+m = ngboost_neo.NGBRegressor(n_estimators=100000, verbose=False, tree_method="hist", n_jobs=1)
+m._collective = dict(host="127.0.0.1", port=port, rank=rank, size=3, row_seed=rank, init_params=np.zeros(2))
+print("ready", flush=True)
+try:
+    m.fit(X, y)
+except RuntimeError as e:
+    print("ERROR", str(e)[:40], flush=True)
+    sys.exit(7)
+"""
+
+
+def test_killed_worker_ends_the_fit_with_an_error():
+    """A worker process that dies mid-fit: the others get an exception (their
+    processes live on), and nobody hangs."""
+    import os
+    import subprocess
+    import sys
+    import time
+
+    hub = _core.Hub(3)
+    env = dict(os.environ, PYTHONPATH=os.path.join(os.path.dirname(__file__), "..", "..", "python"))
+    ps = [subprocess.Popen([sys.executable, "-c", _WORKER, str(hub.port), str(r)], env=env, stdout=subprocess.PIPE,
+                           text=True) for r in range(3)]
+    try:
+        for p in ps:
+            assert p.stdout.readline().strip() == "ready"
+        time.sleep(3)
+        assert all(p.poll() is None for p in ps), "the fit should still be running"
+        ps[1].kill()
+        for p in (ps[0], ps[2]):
+            out, _ = p.communicate(timeout=60)
+            assert p.returncode == 7 and "collective" in out, (p.returncode, out)
+    finally:
+        for p in ps:
+            p.kill()
+        hub.close()
+        hub.join()

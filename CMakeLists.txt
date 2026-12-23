@@ -156,8 +156,13 @@ if(NGB_USE_MLX)
       "-C cmake.define.MLX_ROOT=$(python -c \"import mlx.core, os; print(os.path.dirname(mlx.core.__file__))\")")
   endif()
   find_package(MLX CONFIG REQUIRED PATHS "${MLX_ROOT}/share/cmake/MLX" NO_DEFAULT_PATH)
-  add_library(ngbmlx OBJECT src/backend/mlx/mlx_hist.cc)
-  target_include_directories(ngbmlx PRIVATE include src)
+  set(NGB_METAL_ROWS ${CMAKE_CURRENT_BINARY_DIR}/gen/metal_rows.h)
+  add_custom_command(OUTPUT ${NGB_METAL_ROWS}
+    COMMAND "${Python_EXECUTABLE}" ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_metal.py ${CMAKE_CURRENT_SOURCE_DIR} ${NGB_METAL_ROWS}
+    DEPENDS tools/gen_metal.py src/dist/rows.h src/backend/gpu/dev_math.h src/backend/mlx/dd.metal
+            src/backend/mlx/dd_special.metal)
+  add_library(ngbmlx OBJECT src/backend/mlx/mlx_hist.cc ${NGB_METAL_ROWS})
+  target_include_directories(ngbmlx PRIVATE include src ${CMAKE_CURRENT_BINARY_DIR}/gen)
   target_compile_definitions(ngbmlx PRIVATE NGB_USE_MLX)
   target_compile_features(ngbmlx PRIVATE cxx_std_20)
   target_compile_options(ngbmlx PRIVATE -w)

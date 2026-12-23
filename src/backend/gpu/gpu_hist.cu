@@ -201,7 +201,8 @@ class GpuHistDevice final : public HistDevice {
   }
   std::unique_ptr<HistSession> NewSession(int) override { return std::make_unique<GpuHistSession>(this); }
   std::unique_ptr<DeviceTrainer> NewTrainer(const KernelSpec& spec, intp n, const Targets& targets, const double* w,
-                                            const double* params, HostGradient host_gradient) override;
+                                            const double* params, HostGradient host_gradient,
+                                            HostScoreSum) override;
 
   int ordinal_;
   long long n_total_;
@@ -883,7 +884,7 @@ struct MakeGpuTrainer {
 // Every pair in the table of dist/rows.h runs on the device.
 std::unique_ptr<DeviceTrainer> GpuHistDevice::NewTrainer(const KernelSpec& spec, intp n, const Targets& targets,
                                                          const double* w, const double* params,
-                                                         HostGradient host_gradient) {
+                                                         HostGradient host_gradient, HostScoreSum) {
   if (n <= 0 || n != n_total_ || n >= (1ll << 31)) return nullptr;
   if (targets.y_dim != (spec.dist == "MVN" ? spec.size : 1)) return nullptr;
   std::unique_ptr<DeviceTrainer> trainer;

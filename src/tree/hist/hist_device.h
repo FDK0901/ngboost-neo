@@ -80,6 +80,9 @@ class HistSession {
 // The host's gradients of some rows: (rows or null for all, their number, their
 // n x K parameters, natural?, n x K out).
 using HostGradient = std::function<void(const intp*, intp, const double*, bool, double*)>;
+// The host's sum of weight * score over some rows: (rows or null for all, their
+// number, their n x K parameters).
+using HostScoreSum = std::function<double(const intp*, intp, const double*)>;
 
 // Keeps the parameters of every row, their gradients and the line search on a
 // device, so that a boosting iteration needs no per-row work on the host. It
@@ -106,7 +109,8 @@ class DeviceTrainer {
   virtual double RowNormSum(int which) = 0;
   // parameters -= step * (the trees' predictions), for every row of the data.
   virtual void Step(double step) = 0;
-  // How many gradient steps the host computed (exactly singular metrics).
+  // How many gradient steps the host computed (exactly singular metrics, or
+  // values outside the device's floating-point range).
   virtual intp host_gradient_steps() const { return 0; }
 };
 
@@ -129,7 +133,8 @@ class HistDevice {
   // it for the rare step in which a metric is exactly singular.
   virtual std::unique_ptr<DeviceTrainer> NewTrainer(const KernelSpec& /*spec*/, intp /*n*/,
                                                     const Targets& /*targets*/, const double* /*w*/,
-                                                    const double* /*params*/, HostGradient /*host_gradient*/) {
+                                                    const double* /*params*/, HostGradient /*host_gradient*/,
+                                                    HostScoreSum /*host_score*/) {
     return nullptr;
   }
 };

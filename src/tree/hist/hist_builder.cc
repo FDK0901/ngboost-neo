@@ -166,7 +166,10 @@ class HistBuilder {
         if (wl < mwl || wr < mwl) return;
         if (!(wl > 0.0) || !(wr > 0.0)) return;
         const double proxy = gl * gl / wl + gr * gr / wr;
-        if (proxy > best.proxy) {
+        // A split has to beat the best one by more than rounding: features that
+        // separate the same rows (often as mirror images) tie exactly, and which
+        // one wins must not hang on the last bit of a device's exp or log.
+        if (best.col < 0 ? proxy > best.proxy : proxy > best.proxy * (1.0 + 1e-10)) {
           best.proxy = proxy;
           best.col = j;
           best.bin = bin;
