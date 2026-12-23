@@ -79,6 +79,11 @@ if(NGB_USE_CUDA AND NGB_USE_HIP)
 endif()
 
 if(NGB_USE_CUDA)
+  # Compile for the GPU of the build machine unless told otherwise; pass
+  # -DCMAKE_CUDA_ARCHITECTURES=all-major for a build to be used elsewhere.
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES native)
+  endif()
   enable_language(CUDA)
   add_library(ngbgpu OBJECT src/backend/gpu/gpu_hist.cu)
   target_include_directories(ngbgpu PRIVATE include src)
@@ -123,6 +128,14 @@ if(NGB_USE_MLX)
     execute_process(
       COMMAND "${Python_EXECUTABLE}" -c "import mlx.core, os; print(os.path.dirname(mlx.core.__file__))"
       OUTPUT_STRIP_TRAILING_WHITESPACE OUTPUT_VARIABLE MLX_ROOT ERROR_QUIET)
+  endif()
+  if(NOT MLX_ROOT OR NOT EXISTS "${MLX_ROOT}/share/cmake/MLX/MLXConfig.cmake")
+    message(FATAL_ERROR
+      "NGB_USE_MLX needs the mlx Python package (it carries MLX's C++ library and headers). "
+      "Install it and pass its directory, for example:\n"
+      "  pip install mlx\n"
+      "  pip install . -C cmake.define.NGB_USE_MLX=ON "
+      "-C cmake.define.MLX_ROOT=$(python -c \"import mlx.core, os; print(os.path.dirname(mlx.core.__file__))\")")
   endif()
   find_package(MLX CONFIG REQUIRED PATHS "${MLX_ROOT}/share/cmake/MLX" NO_DEFAULT_PATH)
   add_library(ngbmlx OBJECT src/backend/mlx/mlx_hist.cc)

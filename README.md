@@ -93,8 +93,14 @@ Requirements: a C++17 compiler, CMake ≥ 3.24, Python ≥ 3.10.
 pip install .                                          # CPU
 pip install . -C cmake.define.NGB_USE_CUDA=ON          # NVIDIA: needs the CUDA toolkit (nvcc)
 pip install . -C cmake.define.NGB_USE_HIP=ON           # AMD: needs ROCm (hipcc)
-pip install mlx && pip install . -C cmake.define.NGB_USE_MLX=ON   # Apple silicon
+# Apple silicon: MLX's C++ library comes inside the mlx Python package
+pip install mlx
+pip install . -C cmake.define.NGB_USE_MLX=ON \
+    -C cmake.define.MLX_ROOT=$(python -c "import mlx.core, os; print(os.path.dirname(mlx.core.__file__))")
 ```
+
+A GPU build needs its runtime at import time: the CUDA or ROCm libraries on the
+library path, or `mlx` installed in the same environment.
 
 For development, `tools/refenv` is a locked environment (`uv sync`) that holds
 the Python reference and the exact library versions the parity tests compare

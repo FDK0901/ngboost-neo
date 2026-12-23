@@ -36,6 +36,7 @@ sdist.exclude = ["tools", "tests", "bench", "docs", "build*"]
 # GPU backends are chosen when the wheel is built, for example:
 #   pip install . -C cmake.define.NGB_USE_CUDA=ON        (NVIDIA, needs the CUDA toolkit)
 #   pip install . -C cmake.define.NGB_USE_HIP=ON         (AMD, needs ROCm)
-#   pip install . -C cmake.define.NGB_USE_MLX=ON         (Apple silicon, needs `pip install mlx` first)
+#   pip install . -C cmake.define.NGB_USE_MLX=ON -C cmake.define.MLX_ROOT=<site-packages>/mlx
+#                                                        (Apple silicon, needs `pip install mlx` first)
 [tool.scikit-build.cmake.define]
 NGB_BUILD_PYTHON = "ON"
