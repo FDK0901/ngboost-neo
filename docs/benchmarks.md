@@ -55,10 +55,12 @@ the runs), so these numbers are noisy.
 | 1,000,000 | 10 | not run | not run | 2.09 | 3.10 |
 | 1,000,000 | 100 | not run | not run | 8.43 | 13.85 |
 
-On this GPU the device run is 1.3 to 1.8 times slower than the 16 CPU threads.
-Each device operation (a kernel launch or a small transfer) costs a few
-milliseconds here, and a tree needs some fifty of them; the kernels themselves
-are the ones that run fast on the NVIDIA card.
+The table was measured before the device work was queued instead of awaited
+step by step, when each of some fifty operations per tree cost milliseconds.
+Since then, with a load average of 25 to 40 and CPU and GPU runs interleaved
+(`bench/ab_loop.py`, 5 iterations, seconds in the boosting loop, best of four),
+the GPU is ahead: 1.76 against 2.41 at 1,000,000 x 10, and 2.41 against 4.58 at
+1,000,000 x 50.
 
 ## Reading the GPU columns
 
@@ -107,12 +109,25 @@ to 1e-4). A fit on a given device is reproducible bit for bit.
 
 ## Distributed
 
-`tools/lan_dask_test.py`, 400,000 × 30, 20 iterations, one Dask worker on each
-of the two Linux machines above (CUDA and ROCm), scheduler and hub on the
-first: 7.5 s, against 1.95 s for a single CPU process on the first machine. The
-model was identical to the single-process one. At this size the cost is
-dominated by shipping the data to the workers and by the hub round trips, so
-distribution pays off only for data that does not fit one machine.
+`bench/scale_worker.py`, Normal / LogScore, 20 iterations, seconds in the
+boosting loop. Each test machine has one GPU, so there is no measurement of
+several equal GPUs.
+
+What the collective layer costs: two workers sharing one GTX 1650 Super on
+4,000,000 x 10 take 2.54 s, one worker 2.37 s (7 % more for the same work).
+
+Two different GPUs over 1 Gbit Ethernet: the GTX 1650 Super, and the RX 5500M of
+the laptop, which was busy with other jobs (load average 15 to 30) and about ten
+times slower:
+
+| rows x features | GTX alone | RX alone | both, equal shares | both, 92 % on the GTX |
+|---|---|---|---|---|
+| 4,000,000 x 20 | 3.3 | 34.2 | 16.3 to 24.3 | not measured |
+| 8,000,000 x 10 | 4.6 | 45.6 | 35.0 to 40.1 | 12.0 to 12.3 |
+
+A group runs at the pace of its slowest worker. Adding this second GPU helps
+the slow one and holds back the fast one; distribute over devices of similar
+speed, or for data that does not fit one of them.
 
 ## SIMD and system libraries
 

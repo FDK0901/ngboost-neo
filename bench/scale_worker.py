@@ -2,7 +2,10 @@
 of one synthetic data set and joins the group.
 
     python bench/scale_worker.py hub  WORKERS                       # prints a port, serves one session
-    python bench/scale_worker.py work HOST PORT RANK WORKERS DEVICE [ROWS FEATURES ITERS]
+    python bench/scale_worker.py work HOST PORT RANK WORKERS DEVICE [ROWS FEATURES ITERS [SHARE]]
+
+SHARE is this worker's fraction of the rows (default: equal shares); GPUs of
+different speed need shares in proportion to it.
 """
 import sys
 import time
@@ -19,9 +22,10 @@ if sys.argv[1] == "hub":
     sys.exit()
 
 host, port, rank, size, device = sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), sys.argv[6]
-n, p, iters = (int(a) for a in (sys.argv[7:] or [4_000_000, 20, 20]))
+n, p, iters = (int(a) for a in (sys.argv[7:10] or [4_000_000, 20, 20]))
+share = float(sys.argv[10]) if len(sys.argv) > 10 else 1 / size
 rng = np.random.RandomState(rank)
-rows = n // size
+rows = int(n * share)
 X = rng.randn(rows, p)
 y = X[:, 0] + (0.5 + np.abs(X[:, 1])) * rng.randn(rows)
 kw = dict(verbose=False, tree_method="hist", device=device, random_state=0)
