@@ -85,14 +85,14 @@ intp GenericGesv(intp n, double* a, double* b, intp* ipiv) {
   return 0;
 }
 
-intp Gesv(intp n, double* a, double* b, intp* ipiv) {
+intp GesvMany(intp n, intp n_rhs, double* a, double* b, intp* ipiv) {
   if (g_gesv64 != nullptr) {
-    std::int64_t n64 = n, nrhs = 1, lda = n > 1 ? n : 1, info = 0;
+    std::int64_t n64 = n, nrhs = n_rhs, lda = n > 1 ? n : 1, info = 0;
     g_gesv64(&n64, &nrhs, a, &lda, reinterpret_cast<std::int64_t*>(ipiv), b, &lda, &info);
     return static_cast<intp>(info);
   }
   if (g_gesv32 != nullptr) {
-    std::int32_t n32 = static_cast<std::int32_t>(n), nrhs = 1, lda = n32 > 1 ? n32 : 1, info = 0;
+    std::int32_t n32 = static_cast<std::int32_t>(n), nrhs = static_cast<std::int32_t>(n_rhs), lda = n32 > 1 ? n32 : 1, info = 0;
     std::int32_t piv[64];
     std::vector<std::int32_t> big;
     std::int32_t* p = piv;
@@ -103,12 +103,20 @@ intp Gesv(intp n, double* a, double* b, intp* ipiv) {
     g_gesv32(&n32, &nrhs, a, &lda, p, b, &lda, &info);
     return static_cast<intp>(info);
   }
-  return GenericGesv(n, a, b, ipiv);
+  std::vector<double> lu(static_cast<size_t>(n * n));
+  for (intp c = 0; c < n_rhs; c++) {
+    lu.assign(a, a + n * n);
+    const intp info = GenericGesv(n, lu.data(), b + c * n, ipiv);
+    if (info != 0) return info;
+  }
+  return 0;
 }
+
+intp Gesv(intp n, double* a, double* b, intp* ipiv) { return GesvMany(n, 1, a, b, ipiv); }
 
 namespace {
 
-constexpr int kRowMajor = 101, kColMajor = 102, kTrans = 112;
+constexpr int kRowMajor = 101, kColMajor = 102, kNoTrans = 111, kTrans = 112, kUpper = 121;
 
 #if defined(__APPLE__)
 // Accelerate, ILP64 interface: the routines NumPy's macOS wheels call.
@@ -124,6 +132,9 @@ void ngb_acc_dgemm(int order, int transa, int transb, std::int64_t m, std::int64
 void ngb_acc_dgemv(int order, int trans, std::int64_t m, std::int64_t n, double alpha,
                    const double* a, std::int64_t lda, const double* x, std::int64_t incx,
                    double beta, double* y, std::int64_t incy) __asm("_cblas_dgemv$NEWLAPACK$ILP64");
+void ngb_acc_dsyrk(int order, int uplo, int trans, std::int64_t n, std::int64_t k, double alpha,
+                   const double* a, std::int64_t lda, double beta, double* c, std::int64_t ldc)
+    __asm("_cblas_dsyrk$NEWLAPACK$ILP64");
 double ngb_acc_ddot(std::int64_t n, const double* x, std::int64_t incx, const double* y,
                     std::int64_t incy) __asm("_cblas_ddot$NEWLAPACK$ILP64");
 }
@@ -140,7 +151,8 @@ struct BoundApi {
   void (*gemv)(int, int, Int, Int, double, const double*, Int, const double*, Int, double,
                double*, Int) = nullptr;
   double (*dot)(Int, const double*, Int, const double*, Int) = nullptr;
-  bool complete() const { return gesdd && gemm && gemv && dot; }
+  void (*syrk)(int, int, int, Int, Int, double, const double*, Int, double, double*, Int) = nullptr;
+  bool complete() const { return gesdd && gemm && gemv && dot && syrk; }
 };
 [[maybe_unused]] BoundApi<std::int64_t> g_api64;
 [[maybe_unused]] BoundApi<std::int32_t> g_api32;
@@ -234,6 +246,83 @@ intp ThinSvd(intp k, double* a_colmajor, double* s, double* u, double* vt) {
 }
 
 }  // namespace
+
+namespace {
+
+// The bound routines, or a plain implementation when none is bound.
+template <class Int>
+void SyrkWith(const BoundApi<Int>& api, intp p, const double* a, double* c) {
+  const Int n = static_cast<Int>(p);
+  api.syrk(kRowMajor, kUpper, kNoTrans, n, n, 1.0, a, n, 0.0, c, n);
+}
+template <class Int>
+void GemvWith(const BoundApi<Int>& api, int order, intp p, const double* a, const double* x, double* y) {
+  const Int n = static_cast<Int>(p);
+  api.gemv(order, kTrans, n, n, 1.0, a, n, x, 1, 0.0, y, 1);
+}
+template <class Int>
+void GemmWith(const BoundApi<Int>& api, intp p, const double* a, const double* b, double* c) {
+  const Int n = static_cast<Int>(p);
+  api.gemm(kRowMajor, kTrans, kNoTrans, n, n, n, 1.0, a, n, b, n, 0.0, c, n);
+}
+const BoundApi<std::int64_t>& Api64() {
+#if defined(__APPLE__)
+  static const BoundApi<std::int64_t> api = {ngb_acc_dgesdd, ngb_acc_dgemm, ngb_acc_dgemv, ngb_acc_ddot,
+                                             ngb_acc_dsyrk};
+  return api;
+#else
+  return g_api64;
+#endif
+}
+
+}  // namespace
+
+void SyrkMirrored(intp p, const double* a, double* c) {
+  if (Api64().complete()) {
+    SyrkWith(Api64(), p, a, c);
+  } else if (g_api32.complete()) {
+    SyrkWith(g_api32, p, a, c);
+  } else {
+    for (intp i = 0; i < p; i++)
+      for (intp j = i; j < p; j++) {
+        double acc = 0.0;
+        for (intp l = 0; l < p; l++) acc += a[i * p + l] * a[j * p + l];
+        c[i * p + j] = acc;
+      }
+  }
+  for (intp i = 0; i < p; i++)
+    for (intp j = i + 1; j < p; j++) c[j * p + i] = c[i * p + j];
+}
+
+void GemvTrans(bool row_major, intp p, const double* a, const double* x, double* y) {
+  const int order = row_major ? kRowMajor : kColMajor;
+  if (Api64().complete()) return GemvWith(Api64(), order, p, a, x, y);
+  if (g_api32.complete()) return GemvWith(g_api32, order, p, a, x, y);
+  for (intp i = 0; i < p; i++) {
+    double acc = 0.0;
+    for (intp j = 0; j < p; j++) acc += (row_major ? a[j * p + i] : a[i * p + j]) * x[j];
+    y[i] = acc;
+  }
+}
+
+void GemmTransNo(intp p, const double* a, const double* b, double* c) {
+  if (Api64().complete()) return GemmWith(Api64(), p, a, b, c);
+  if (g_api32.complete()) return GemmWith(g_api32, p, a, b, c);
+  for (intp i = 0; i < p; i++)
+    for (intp j = 0; j < p; j++) {
+      double acc = 0.0;
+      for (intp l = 0; l < p; l++) acc += a[l * p + i] * b[l * p + j];
+      c[i * p + j] = acc;
+    }
+}
+
+double Dot(intp n, const double* x, const double* y) {
+  if (Api64().complete()) return Api64().dot(n, x, 1, y, 1);
+  if (g_api32.complete()) return g_api32.dot(static_cast<std::int32_t>(n), x, 1, y, 1);
+  double acc = 0.0;
+  for (intp i = 0; i < n; i++) acc += x[i] * y[i];
+  return acc;
+}
 
 intp PinvApply(intp k, const double* a, const double* g, double* out) {
   const size_t kk = static_cast<size_t>(k * k);
@@ -401,7 +490,13 @@ bool BindLibrary(const char* library_path, const char* gesv, const char* gesdd, 
   void* s_gemm = dlsym(handle, gemm);
   void* s_gemv = dlsym(handle, gemv);
   void* s_dot = dlsym(handle, dot);
-  if (!s_gesv || !s_gesdd || !s_gemm || !s_gemv || !s_dot) return false;
+  // NumPy's library names its routines alike: cblas_dgemm -> cblas_dsyrk
+  std::string syrk = gemm;
+  const size_t at = syrk.find("gemm");
+  if (at == std::string::npos) return false;
+  syrk.replace(at, 4, "syrk");
+  void* s_syrk = dlsym(handle, syrk.c_str());
+  if (!s_syrk || !s_gesv || !s_gesdd || !s_gemm || !s_gemv || !s_dot) return false;
   if (ilp64) {
     g_gesv64 = reinterpret_cast<GesvIlp64>(s_gesv);
     g_gesv32 = nullptr;
@@ -409,6 +504,7 @@ bool BindLibrary(const char* library_path, const char* gesv, const char* gesdd, 
     g_api64.gemm = reinterpret_cast<decltype(g_api64.gemm)>(s_gemm);
     g_api64.gemv = reinterpret_cast<decltype(g_api64.gemv)>(s_gemv);
     g_api64.dot = reinterpret_cast<decltype(g_api64.dot)>(s_dot);
+    g_api64.syrk = reinterpret_cast<decltype(g_api64.syrk)>(s_syrk);
     g_api32 = BoundApi<std::int32_t>();
   } else {
     g_gesv32 = reinterpret_cast<GesvLp64>(s_gesv);
@@ -417,6 +513,7 @@ bool BindLibrary(const char* library_path, const char* gesv, const char* gesdd, 
     g_api32.gemm = reinterpret_cast<decltype(g_api32.gemm)>(s_gemm);
     g_api32.gemv = reinterpret_cast<decltype(g_api32.gemv)>(s_gemv);
     g_api32.dot = reinterpret_cast<decltype(g_api32.dot)>(s_dot);
+    g_api32.syrk = reinterpret_cast<decltype(g_api32.syrk)>(s_syrk);
     g_api64 = BoundApi<std::int64_t>();
   }
   g_name = std::string("bound:") + gesv;

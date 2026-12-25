@@ -788,6 +788,11 @@ NB_MODULE(_core, m) {
           return nb::cast(CopyToNumpy<double>(
               out.data(), {static_cast<size_t>(n), static_cast<size_t>(k), static_cast<size_t>(k)}));
         }
+        if (what == "natural_closed_form") {
+          std::vector<double> out(static_cast<size_t>(n * k));
+          if (!kernel->Natural(params.data(), t, n, out.data())) return nb::none();
+          return nb::cast(CopyToNumpy<double>(out.data(), {static_cast<size_t>(n), static_cast<size_t>(k)}));
+        }
         if (what == "natural_grad") {
           std::vector<double> out(static_cast<size_t>(n * k)), metric(static_cast<size_t>(n * k * k));
           kernel->DScore(params.data(), t, n, out.data());

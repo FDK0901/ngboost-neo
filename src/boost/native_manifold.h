@@ -6,6 +6,7 @@
 
 #include "boost/interfaces.h"
 #include "dist/kernel.h"
+#include "numerics/lapack.h"
 
 namespace ngb {
 
@@ -15,11 +16,6 @@ struct TargetStore {
   const std::int64_t* label = nullptr;
   const std::uint8_t* event = nullptr;
   intp y_dim = 1;
-};
-
-// NumPy raises numpy.linalg.LinAlgError for these.
-struct LinAlgError : std::runtime_error {
-  using std::runtime_error::runtime_error;
 };
 
 // The natural gradient step, shared with tests: solves metric[i] x = grad[i]
@@ -63,6 +59,12 @@ class NativeManifold final : public Manifold {
   };
   // Targets aligned with `rows` (gathers when rows is a subset).
   void Gather(const DataRef& data, const RowSet& rows, Gathered* g) const;
+
+  // OpenBLAS serialises concurrent small calls: kernels that make them run on
+  // one thread there.
+  int KernelThreads() const {
+    return kernel_->uses_blas() && !lapack::ParallelCallsScale() ? 1 : n_threads_;
+  }
 
   std::unique_ptr<DistKernel> kernel_;
   int n_threads_;

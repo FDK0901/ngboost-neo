@@ -9,9 +9,10 @@ import numpy as np, ngboost_neo, ngboost_neo.distns as D, ngboost_neo.scores as 
 from test_on_device import REGRESSION, CLASSIFICATION, SURVIVAL, _data, _dist, COMMON
 C=[]
 for d,s,k in REGRESSION: X,y,_=_data(k); C.append((d+s,ngboost_neo.NGBRegressor,dict(Dist=_dist(d),Score=getattr(NS,s)),(X,y)))
-for d,k in CLASSIFICATION[:-1]: X,y,_=_data(k); C.append((d,ngboost_neo.NGBClassifier,dict(Dist=_dist(d)),(X,y)))
+for d,k in CLASSIFICATION: X,y,_=_data(k); C.append((d,ngboost_neo.NGBClassifier,dict(Dist=_dist(d)),(X,y)))
 X,y,r=_data("real",n=4000)
-for p in (1,): C.append((f"mvn{p}",ngboost_neo.NGBRegressor,dict(Dist=D.MultivariateNormal(p)),(X,np.column_stack([y+j*r.randn(len(y)) for j in range(p)]))))
+for p in (1,2,3,5,7): C.append((f"mvn{p}",ngboost_neo.NGBRegressor,dict(Dist=D.MultivariateNormal(p)),(X,np.column_stack([y+j*r.randn(len(y)) for j in range(p)]))))
+for c in (4,10,20): C.append((f"k{c}",ngboost_neo.NGBClassifier,dict(Dist=D.k_categorical(c)),(X,np.digitize(y,np.quantile(y,np.arange(1,c)/c)))))
 seen={}; first={}; T=time.time(); reps=0
 while time.time()-T<float(sys.argv[1]):
     for n,c,k,a in C:

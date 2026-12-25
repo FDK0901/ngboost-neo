@@ -426,18 +426,27 @@ __global__ void RowGradKernel(Row row, long long nb, int k, const std::uint32_t*
   const long long r = DataRow(i, rows);
   double p[Row::kMaxK], g[Row::kMaxK], yv[rows::TargetWidth<Row>::kMax];
   LoadParams(r, i, k, params, nullptr, 0.0, p);
-  row.DScore(p, LoadTarget(r, y, y_dim, label, event, yv), g);
-  if (natural) {
-    double m[Row::kMaxK * Row::kMaxK];
-    int ipiv[Row::kMaxK];
-    row.Metric(p, m);
-    for (int rr = 0; rr < k; rr++)  // to column-major
-      for (int c = 0; c < rr; c++) {
-        const double v = m[rr * k + c];
-        m[rr * k + c] = m[c * k + rr];
-        m[c * k + rr] = v;
-      }
-    if (SmallGesv(k, m, g, ipiv) != 0) flags[1] = 1;
+  const rows::RowT t = LoadTarget(r, y, y_dim, label, event, yv);
+  if constexpr (rows::HasNatural<Row>::value) {
+    if (natural) {
+      if (!row.Natural(p, t, g)) flags[1] = 1;
+    } else {
+      row.DScore(p, t, g);
+    }
+  } else {
+    row.DScore(p, t, g);
+    if (natural) {
+      double m[Row::kMaxK * Row::kMaxK];
+      int ipiv[Row::kMaxK];
+      row.Metric(p, m);
+      for (int rr = 0; rr < k; rr++)  // to column-major
+        for (int c = 0; c < rr; c++) {
+          const double v = m[rr * k + c];
+          m[rr * k + c] = m[c * k + rr];
+          m[c * k + rr] = v;
+        }
+      if (SmallGesv(k, m, g, ipiv) != 0) flags[1] = 1;
+    }
   }
   bool bad = false;
   for (int j = 0; j < k; j++) {

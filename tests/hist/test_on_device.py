@@ -52,6 +52,10 @@ def _data(kind, n=6000, seed=11, missing=True):
         y = np.digitize(f + noise, [-0.7, 0.7])
     elif kind == "classes5":
         y = np.digitize(f + noise, [-1.2, -0.4, 0.4, 1.2])
+    elif kind in ("classes10", "classes20"):
+        c = int(kind[7:])
+        z = f + noise
+        y = np.digitize(z, np.quantile(z, np.arange(1, c) / c))
     else:
         raise ValueError(kind)
     return X, y, rng
@@ -70,7 +74,8 @@ REGRESSION = [
     ("Weibull", "LogScore", "positive"), ("Poisson", "LogScore", "count"),
     ("Beta", "LogScore", "unit"),
 ]
-CLASSIFICATION = [("Bernoulli", "binary"), ("BetaBernoulli", "binary"), ("k3", "classes3"), ("k5", "classes5")]
+CLASSIFICATION = [("Bernoulli", "binary"), ("BetaBernoulli", "binary"), ("k3", "classes3"), ("k5", "classes5"), ("k10", "classes10"),
+                  ("k20", "classes20")]
 SURVIVAL = [("LogNormal", "LogScore"), ("LogNormal", "CRPScore"), ("Exponential", "LogScore"),
             ("Exponential", "CRPScore")]
 
@@ -78,8 +83,8 @@ SURVIVAL = [("LogNormal", "LogScore"), ("LogNormal", "CRPScore"), ("Exponential"
 def _dist(name):
     if name == "k3":
         return ND.k_categorical(3)
-    if name == "k5":
-        return ND.k_categorical(5)
+    if name[0] == "k":
+        return ND.k_categorical(int(name[1:]))
     return getattr(ND, name)
 
 
@@ -92,21 +97,9 @@ def _dist(name):
 RTOL = {"T": 1e-3, "BetaBernoulli": 1e-4}
 
 
-def scored_on_host(dev, cpu, X):
-    """MLX leaves more than 3 classes or 1 dimension to the host, and then the
-    model is the CPU's, byte for byte."""
-    if not dev._state().report["device"].startswith("mlx") or dev.pred_param(X[:1]).shape[-1] <= 3:
-        return False
-    assert dev._state().report["on_device"] is False
-    assert dev.pred_param(X).tobytes() == cpu.pred_param(X).tobytes()
-    return True
-
-
 def assert_same_model(dev, cpu, X, rtol=1e-7):
     """The same trees (structure and split points), step sizes, and parameters
     that agree to the rounding of the device's elementary functions."""
-    if scored_on_host(dev, cpu, X):
-        return
     assert dev._state().report["on_device"] is True
     assert cpu._state().report["on_device"] is False
     assert len(dev.base_models) == len(cpu.base_models)
@@ -136,7 +129,7 @@ def test_regression_on_device(device, dist, score, kind):
     assert_same_model(dev, cpu, X, rtol=RTOL.get(dist, 1e-7))
 
 
-@pytest.mark.parametrize("p", [1, 2, 3, 4, 5])
+@pytest.mark.parametrize("p", [1, 2, 3, 4, 5, 7])
 @pytest.mark.parametrize("minibatch_frac", [1.0, 0.5])
 def test_multivariate_normal_on_device(device, p, minibatch_frac):
     _require(device)
@@ -274,8 +267,8 @@ def test_what_stays_on_the_host(device):
 
     m = ngboost_neo.NGBRegressor(Dist=MyNormal, **base).fit(X, y)
     assert m._state().report["on_device"] is False
-    # the device form of the multivariate normal goes up to 5 dimensions
-    Y6 = X[:, :1] + rng.randn(3000, 6)
-    m = ngboost_neo.NGBRegressor(Dist=ND.MultivariateNormal(6), **dict(base, n_estimators=1)).fit(X, Y6)
+    # beyond 16 dimensions the multivariate normal is scored by its Python class
+    Y17 = X[:200, :1] + rng.randn(200, 17)
+    m = ngboost_neo.NGBRegressor(Dist=ND.MultivariateNormal(17), **dict(base, n_estimators=1)).fit(X[:200], Y17)
     assert m._state().report["on_device"] is False
     assert m._state().report["device"].startswith(device.split(":")[0])

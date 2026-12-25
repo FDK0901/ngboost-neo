@@ -30,7 +30,13 @@ def kernel_matches(dist, kernel, size, target):
         params = rng.randn(n, dist.n_params) * 2.0
         params[:16] *= 60.0  # reaches the clipping of the factory's parameters
         params = np.ascontiguousarray(params)
-        if target == "unit":
+        if target == "vector":
+            # half of the rows are moderate, half reach nearly singular matrices
+            params[:16] /= 20.0
+            params[: n // 2] /= 4.0
+            y = rng.randn(n, int(size))
+            targets, Y = {"y": y}, y
+        elif target == "unit":
             y = rng.rand(n)
             y[:6] = [0.0, 1.0, -0.5, 1.5, 1e-300, 1 - 1e-16]
             targets, Y = {"y": y}, y

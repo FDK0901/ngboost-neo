@@ -33,6 +33,14 @@ class DistKernel {
   virtual void DScore(const double* params, const Targets& t, intp n, double* out) const = 0;
   // out is (n x K x K), row-major.
   virtual void Metric(const double* params, intp n, double* out) const = 0;
+  // The natural gradient by a closed form, where the metric has one. False when
+  // there is none, or when a row's metric is singular: the caller then solves
+  // DScore against Metric. Equal to that to rounding, so not for the exact mode.
+  virtual bool Natural(const double* /*params*/, const Targets& /*t*/, intp /*n*/, double* /*out*/) const {
+    return false;
+  }
+  // Whether the kernel calls the bound BLAS (see lapack::ParallelCallsScale).
+  virtual bool uses_blas() const { return false; }
 };
 
 struct KernelSpec {

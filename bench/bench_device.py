@@ -54,6 +54,10 @@ def main():
         ("Bernoulli", ngboost_neo.NGBClassifier, {}, (X, (f + noise > 0).astype(int))),
         ("5 classes", ngboost_neo.NGBClassifier, dict(Dist=D.k_categorical(5)),
          (X, np.digitize(f + noise, [-1.2, -0.4, 0.4, 1.2]))),
+        ("MultivariateNormal(2)", ngboost_neo.NGBRegressor, dict(Dist=D.MultivariateNormal(2)),
+         (X, np.column_stack([real, noise]))),
+        ("MultivariateNormal(5)", ngboost_neo.NGBRegressor, dict(Dist=D.MultivariateNormal(5)),
+         (X, np.column_stack([real] + [noise + j * rng.randn(args.n) for j in range(4)]))),
         ("LogNormal survival, 30% censored", ngboost_neo.NGBSurvival, {},
          (X, np.minimum(positive, censor), (positive <= censor).astype(int))),
     ]

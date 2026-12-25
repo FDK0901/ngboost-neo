@@ -69,34 +69,23 @@ a = rows.index("  WeibullLog() {")
 b = rows.index("  NGB_HD int n_params()", a)
 rows = rows[:a] + "  WeibullLog() : fi00_(%r), one_minus_gamma_(%r) {}\n" % (math.pi**2.0 / 6 + (1 - gamma) ** 2.0, 1 - gamma) + rows[b:]
 math_h = (root / "src/backend/gpu/dev_math.h").read_text()
-# Sizes held in a member (the number of classes, the dimension) become the
-# literal NGB_SIZE, which each kernel defines; a class index becomes a scan.
-def fixed_size(s, name, member, bound):
-    a = s.index("struct %s {" % name)
-    b = s.index("\n};\n", a)
-    body = s[a:b]
-    body = re.sub(r"\b%s\b(?!\()" % member, "NGB_SIZE", body)
-    body = body.replace(": NGB_SIZE(", ": %s(" % member).replace("int NGB_SIZE;", "int %s;" % member)
-    body = body.replace("[%s]" % bound, "[NGB_SIZE]")
-    # the constructor initialises the member it no longer reads
-    return s[:a] + body + s[b:]
 
 
-def constant_sizes(s):
-    s = fixed_size(s, "CategoricalLog", "k_", "kMaxClasses")
-    s = fixed_size(s, "MvnLog", "p_", "MaxP")
-    old = "return -M::Log(probs[t.label]);"
-    assert old in s
-    return s.replace(
-        old, "double q = probs[0];\n    for (int j = 1; j < NGB_SIZE; j++) if (t.label == j) q = probs[j];\n    return -M::Log(q);"
-    )
+def without(s, start):
+    """Drops one struct template: Categorical and the multivariate normal need
+    arrays, which src/backend/mlx/mlx_hist.cc avoids (see LoadRow there)."""
+    a = s.index(start)
+    a = s.rindex("\ntemplate <", 0, a)
+    return s[:a] + s[s.index("\n};\n", a) + 4 :]
 
 
+for name in ("struct CategoricalLog {", "struct MvnLog {", "struct HasNatural<CategoricalLog", "struct HasNatural<MvnLog", "struct TargetWidth<MvnLog"):
+    rows = without(rows, name)
 text = "\n".join(
     [
         (root / "src/backend/mlx/dd.metal").read_text(),
         translate((root / "src/backend/mlx/dd_special.metal").read_text()),
-        translate(constant_sizes(rows)),
+        translate(rows),
         translate(math_h),
     ]
 )

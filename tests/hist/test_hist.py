@@ -328,7 +328,7 @@ def test_everything_on_the_device(device, variant):
 
 # ---------------------------------------------------------------------------
 # MultivariateNormal: a native kernel that agrees with the Python class to
-# rounding, used in hist mode (the exact mode keeps the Python class).
+# rounding, used in hist mode (tests/parity/test_mvn.py has the exact one).
 # ---------------------------------------------------------------------------
 
 
@@ -365,6 +365,17 @@ def test_mvn_hist_fit_runs_natively_and_matches_the_python_path(device):
     python_path = ngboost_neo.NGBRegressor(Dist=Wrapped, **kw).fit(X, Y)
     assert python_path._state().report["distribution"] is False
     np.testing.assert_allclose(native.pred_param(X), python_path.pred_param(X), rtol=1e-6, atol=1e-8)
-    # and the exact mode keeps using the Python class, which is what matches the reference bit for bit
-    exact = ngboost_neo.NGBRegressor(Dist=ND.MultivariateNormal(2), n_estimators=3, verbose=False).fit(X, Y)
-    assert exact._state().report["distribution"] is False
+
+
+@pytest.mark.parametrize("dist,size", [("MVN", p) for p in (1, 2, 3, 5, 6, 16)] + [("Categorical", c) for c in (2, 3, 5, 16, 17, 40)])
+def test_closed_form_natural_gradient(dist, size):
+    """F^-1 g without forming F, against the plain solve."""
+    from ngboost_neo import _core
+
+    rng = np.random.RandomState(size)
+    n, k = 200, size * (size + 3) // 2 if dist == "MVN" else size - 1
+    params = rng.randn(n, k) * (0.5 if size < 6 else 0.15)
+    targets = {"y": rng.randn(n, size)} if dist == "MVN" else {"label": rng.randint(0, size, n)}
+    args = (dist, "LogScore", False, size, 0.0, params, targets)
+    closed, solved = (np.asarray(_core.kernel_eval(*args, w)) for w in ("natural_closed_form", "natural_grad"))
+    np.testing.assert_allclose(closed, solved, rtol=1e-7, atol=1e-9)

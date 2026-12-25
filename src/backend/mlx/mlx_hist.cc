@@ -259,21 +259,20 @@ template <class M>
 std::string RowSource(const rows::BetaBernoulliLog<M>&) {
   return "ngb::rows::BetaBernoulliLog<ngb::DevMath> row;";
 }
-template <class M>
-std::string RowSource(const rows::CategoricalLog<M>& r) {
-  return "ngb::rows::CategoricalLog<ngb::DevMath> row(" + std::to_string(r.k_) + ");";
-}
+// These two have kernels of their own.
+template <class M, int N>
+std::string RowSource(const rows::CategoricalLog<M, N>&) { return ""; }
 template <class M, int P>
-std::string RowSource(const rows::MvnLog<M, P>& r) {
-  const std::string p = std::to_string(r.p_);
-  return "ngb::rows::MvnLog<ngb::DevMath, " + p + "> row(" + p + ");";
-}
+std::string RowSource(const rows::MvnLog<M, P>&) { return ""; }
 
 struct RowInfo {
   std::string source;
   double arg = 0.0;
   int k = 0, y_dim = 1;
-  int size = 1;  // the number of classes or dimensions, NGB_SIZE in the kernel
+  // Categorical and MultivariateNormal run in two passes: `aux` computes, per
+  // row (and dimension), what the score and gradient kernels then read.
+  enum Kind { kRow, kCategorical, kMvn } kind = kRow;
+  int size = 1;  // the number of classes or dimensions
   // Beta and BetaBernoulli replace non-finite values by constants, which would
   // hide a parameter beyond float32's range: such steps go to the host.
   bool guarded = false;
@@ -351,6 +350,123 @@ std::string GradTail(const RowInfo& info) {
     }
 )METAL";
 }
+
+// ---- Categorical and MultivariateNormal -------------------------------------
+// The formulas of dist/rows.h (CategoricalLog, MvnLog) with their closed-form
+// natural gradients, one output value per thread. Nothing is kept in an array
+// of the kernel: loops read the parameters from the device's buffers, and what
+// several values share goes through a buffer (`aux`).
+
+// P(q): parameter q of batch row i, moved along the projection in a line search.
+const char* const kParam = R"METAL(
+#define NGB_PAIR(a, at) real((a)[2u * (at)], (a)[2u * (at) + 1u])
+#define P(q) (meta[2] != 0 ? NGB_PAIR(params, r * K + (q)) - NGB_PAIR(proj, i * K + (q)) * real(fmeta[2], fmeta[3]) \
+                           : NGB_PAIR(params, r * K + (q)))
+#define Y(q) NGB_PAIR(y, r * D + (q))
+#define AT(r_, c_) (D + (r_) * ((r_) + 1u) / 2u + (c_))
+)METAL";
+
+// aux[i] = (max x, sum exp(x - max x)) over the logits x = (0, p_1, ...).
+const char* const kCatAux = R"METAL(
+    uint i = thread_position_in_grid.x, r = rows[i];
+    real top(0.0f), sum(0.0f);
+    bool bad = false;
+    for (uint q = 0; q < K; q++) {
+        real v = P(q);
+        if (!isfinite(v.hi)) bad = true;
+        if (v > top) top = v;
+    }
+    sum = dd_exp(-top);
+    for (uint q = 0; q < K; q++) sum = sum + dd_exp(P(q) - top);
+    if (bad) sum = real(NAN);
+    out[4u * i] = top.hi; out[4u * i + 1u] = top.lo;
+    out[4u * i + 2u] = sum.hi; out[4u * i + 3u] = sum.lo;
+)METAL";
+// -log(exp(x_label - max) / sum)
+const char* const kCatScore = R"METAL(
+    uint i = thread_position_in_grid.x, r = rows[i];
+    int l = label[r];
+    real x(0.0f);
+    if (l > 0) x = P((uint)(l - 1));
+    real sc = dd_log(NGB_PAIR(aux, 2u * i + 1u)) - (x - NGB_PAIR(aux, 2u * i));
+    if (meta[5] != 0) sc = sc * NGB_PAIR(w, r);
+    out[2u * i] = sc.hi;
+    out[2u * i + 1u] = sc.lo;
+)METAL";
+// Natural: [label == 0] / q_0 - [label == j] / q_j. Plain: q_j - [label == j].
+const char* const kCatGrad = R"METAL(
+    uint t = thread_position_in_grid.x, i = t / K, q = t % K, r = rows[i];
+    int l = label[r];
+    real top = NGB_PAIR(aux, 2u * i), sum = NGB_PAIR(aux, 2u * i + 1u), g(0.0f);
+    if (meta[6] != 0) {
+        if (l == 0 || l == (int)q + 1) {
+            real x(0.0f);
+            if (l != 0) x = P(q);
+            real e = dd_exp(x - top);
+            g = e.hi > 1e-23f ? sum / e : real(NAN);  // out of float32's range: to the host
+            if (l != 0) g = -g;
+        }
+        if (sum.hi != sum.hi) g = sum;
+    } else {
+        g = dd_exp(P(q) - top) / sum;
+        if (l == (int)q + 1) g = g - real(1.0f);
+    }
+    out[2u * t] = g.hi;
+    out[2u * t + 1u] = g.lo;
+)METAL";
+
+// aux[i, j] = (eta_j, L_jj) with eta = L^T (loc - y).
+const char* const kMvnAux = R"METAL(
+    uint t = thread_position_in_grid.x, i = t / D, j = t % D, r = rows[i];
+    real d = dd_exp(P(AT(j, j))) + real(9.99999997e-07f, 2.52514726e-14f);
+    real acc = d * (P(j) - Y(j));
+    for (uint a = j + 1u; a < D; a++) acc = acc + P(AT(a, j)) * (P(a) - Y(a));
+    out[4u * t] = acc.hi; out[4u * t + 1u] = acc.lo;
+    out[4u * t + 2u] = d.hi; out[4u * t + 3u] = d.lo;
+)METAL";
+const char* const kMvnScore = R"METAL(
+    uint i = thread_position_in_grid.x, r = rows[i];
+    real sc(0.0f);
+    for (uint j = 0; j < D; j++) {
+        real eta = NGB_PAIR(aux, 2u * (i * D + j)), d = NGB_PAIR(aux, 2u * (i * D + j) + 1u);
+        sc = sc + (dd_scale(eta * eta, 0.5f) - dd_log(d) + real(fmeta[4], fmeta[5]));
+    }
+    if (meta[5] != 0) sc = sc * NGB_PAIR(w, r);
+    out[2u * i] = sc.hi;
+    out[2u * i + 1u] = sc.lo;
+)METAL";
+const char* const kMvnGrad = R"METAL(
+#define ETA(j) NGB_PAIR(aux, 2u * (i * D + (j)))
+#define DIAG(j) NGB_PAIR(aux, 2u * (i * D + (j)) + 1u)
+    uint t = thread_position_in_grid.x, i = t / K, q = t % K, r = rows[i];
+    bool natural = meta[6] != 0, mean = q < D;
+    uint a = q, c = 0u;  // the mean of dimension a, or L[a][c]
+    if (!mean) {
+        a = 0u;
+        c = q - D;
+        while (c > a) { c -= a + 1u; a += 1u; }
+    }
+    real g(0.0f);
+    if (mean ? !natural : (natural && a != c)) {
+        // sum_{j = c..a} L[a][j] eta_j
+        g = DIAG(a) * ETA(a);
+        for (uint j = c; j < a; j++) g = g + P(AT(a, j)) * ETA(j);
+    }
+    if (mean) {
+        if (natural) g = P(a) - Y(a);
+    } else {
+        real e = ETA(c);
+        if (natural) {
+            if (a == c) g = dd_scale(e * e - real(1.0f), 0.5f);
+            else g = e * g - P(AT(a, c)) * dd_scale(e * e + real(1.0f), 0.5f);
+        } else {
+            g = e * (P(a) - Y(a));
+            if (a == c) g = g * DIAG(a) - real(1.0f);
+        }
+    }
+    out[2u * t] = g.hi;
+    out[2u * t + 1u] = g.lo;
+)METAL";
 
 // Solves the K x K metric against the gradient. A Fisher information matrix is
 // symmetric positive definite, for which elimination in the given order is
@@ -604,14 +720,33 @@ class MlxTrainer final : public DeviceTrainer {
     std::string id;
     for (char c : info.source + "_" + std::to_string(info.y_dim))
       if (std::isalnum(static_cast<unsigned char>(c))) id += c;
-    const std::string header =
-        "#define NGB_SIZE " + std::to_string(info.size) + "\n" + kMetalRows + kSolve;
-    score_ = mx::fast::metal_kernel(
-        "ngb_score_" + id, {"rows", "params", "proj", "y", "label", "event", "w", "meta", "fmeta"}, {"out"},
-        LoadRow(info, true) + kScoreTail, header);
-    grad_ = mx::fast::metal_kernel("ngb_grad_" + id, {"rows", "params", "y", "label", "event", "meta", "fmeta"},
-                                   {"out"}, LoadRow(info, false) + GradTail(info), header);
-    const std::string common = std::string("#define NGB_SIZE 1\n") + kMetalRows;  // the same for every distribution
+    if (info.kind == RowInfo::kRow) {
+      const std::string header = std::string(kMetalRows) + kSolve;
+      score_ = mx::fast::metal_kernel(
+          "ngb_score_" + id, {"rows", "params", "proj", "y", "label", "event", "w", "meta", "fmeta"}, {"out"},
+          LoadRow(info, true) + kScoreTail, header);
+      grad_ = mx::fast::metal_kernel("ngb_grad_" + id, {"rows", "params", "y", "label", "event", "meta", "fmeta"},
+                                     {"out"}, LoadRow(info, false) + GradTail(info), header);
+    } else {
+      const bool cat = info.kind == RowInfo::kCategorical;
+      const std::string size = std::to_string(info.size);
+      const std::string header = std::string(kMetalRows) + "\n#define K " + std::to_string(info.k) + "u\n#define D " +
+                                 size + "u\n" + kParam;
+      const std::string tag = (cat ? "cat" : "mvn") + size;
+      // The generated kernel only declares the inputs its source names, and the
+      // macros hide them: name them all.
+      const std::string use =
+          "(void)rows; (void)params; (void)proj; (void)y; (void)label; (void)w; (void)aux; (void)meta; (void)fmeta;\n";
+      auto two_pass = [&](const char* what, const char* source) {
+        return mx::fast::metal_kernel(std::string("ngb_") + what + "_" + tag,
+                                      {"rows", "params", "proj", "y", "label", "w", "aux", "meta", "fmeta"}, {"out"},
+                                      use + source, header);
+      };
+      aux_ = two_pass("aux", cat ? kCatAux : kMvnAux);
+      score_ = two_pass("score", cat ? kCatScore : kMvnScore);
+      grad_ = two_pass("grad", cat ? kCatGrad : kMvnGrad);
+    }
+    const std::string common = std::string(kMetalRows);  // the same for every distribution
     auto make = [&](const char* name, std::vector<std::string> in, std::vector<std::string> out, const char* src) {
       return mx::fast::metal_kernel(name, in, out, src, common);
     };
@@ -651,13 +786,16 @@ class MlxTrainer final : public DeviceTrainer {
     float f[8] = {};
     Split(info_.arg, f);
     Split(scale, f + 2);
-    const std::vector<mx::array> in = {
-        *d_->rows_, params_, move ? proj_ : none_, y_, label_, event_, w_,
-        IntArray({static_cast<int>(k_), y_dim_, move ? 1 : 0, has_label_, has_event_, weighted_, 0, 0}),
-        mx::array(f, mx::Shape{8}, mx::float32)};
-    const double s = Checked([&] {
-      return std::make_pair(Run(score_, in, n, 2 * n), Run(score_, in, n, 2 * n));
-    });
+    Split(kLogSqrt2Pi, f + 4);
+    const mx::array meta = IntArray(
+        {static_cast<int>(k_), y_dim_, move ? 1 : 0, has_label_, has_event_, weighted_, 0, 0});
+    const mx::array fm(f, mx::Shape{8}, mx::float32), moved = move ? proj_ : none_;
+    auto score = [&] {
+      if (info_.kind == RowInfo::kRow)
+        return Run(score_, {*d_->rows_, params_, moved, y_, label_, event_, w_, meta, fm}, n, 2 * n);
+      return Run(score_, {*d_->rows_, params_, moved, y_, label_, w_, Aux(moved, meta, fm), meta, fm}, n, 2 * n);
+    };
+    const double s = Checked([&] { return std::make_pair(score(), score()); });
     if (std::isfinite(s)) return s;
     // Outside the range of float32 (or truly not finite): the host decides.
     std::vector<double> p = BatchParams();
@@ -674,13 +812,18 @@ class MlxTrainer final : public DeviceTrainer {
     if (n == 0) return true;
     float f[8] = {};
     Split(info_.arg, f);
-    const std::vector<mx::array> in = {
-        *d_->rows_, params_, y_, label_, event_,
-        IntArray({static_cast<int>(k_), y_dim_, 0, has_label_, has_event_, weighted_, natural, 0}),
-        mx::array(f, mx::Shape{8}, mx::float32)};
+    const mx::array meta =
+        IntArray({static_cast<int>(k_), y_dim_, 0, has_label_, has_event_, weighted_, natural, 0});
+    const mx::array fm(f, mx::Shape{8}, mx::float32);
+    auto gradient = [&] {
+      if (info_.kind == RowInfo::kRow)
+        return Run(grad_, {*d_->rows_, params_, y_, label_, event_, meta, fm}, n, 2 * n * k);
+      return Run(grad_, {*d_->rows_, params_, none_, y_, label_, w_, Aux(none_, meta, fm), meta, fm}, n * k,
+                 2 * n * k);
+    };
     const double sum = Checked([&] {
-      grads_ = Run(grad_, in, n, 2 * n * k);
-      return std::make_pair(grads_, Run(grad_, in, n, 2 * n * k));
+      grads_ = gradient();
+      return std::make_pair(grads_, gradient());
     });
     if (std::isfinite(sum) && Maxima()) return true;
     // Runs that do not agree, a singular metric, or values outside the range of float32.
@@ -786,6 +929,13 @@ class MlxTrainer final : public DeviceTrainer {
     mx::eval({proj_});
     have_projection_ = true;
   }
+  // The first pass of Categorical (4 floats per row) and MultivariateNormal
+  // (4 floats per row and dimension).
+  mx::array Aux(const mx::array& moved, const mx::array& meta, const mx::array& fm) {
+    const size_t threads = static_cast<size_t>(nb()) * (info_.kind == RowInfo::kMvn ? static_cast<size_t>(info_.size) : 1);
+    return Run(aux_, {*d_->rows_, params_, moved, y_, label_, w_, none_, meta, fm}, threads,
+               std::max<size_t>(4 * threads, 8));
+  }
   // Evaluates a row formula twice and returns the sum of the values once both
   // runs agree in every bit, or NaN (which sends the step to the host) if they
   // do not after a few attempts. The kernels of larger formulas spill to stack
@@ -864,6 +1014,7 @@ class MlxTrainer final : public DeviceTrainer {
   bool weighted_, has_label_, has_event_;
   HostGradient host_gradient_;
   HostScoreSum host_score_;
+  static constexpr double kLogSqrt2Pi = 0.9189385332046727;
   intp host_steps_ = 0, repeats_ = 0;
   std::vector<int> grad_exp_;  // grads_ holds the gradients divided by 2^grad_exp_, per column
   bool have_projection_ = false;
@@ -874,7 +1025,7 @@ class MlxTrainer final : public DeviceTrainer {
   std::vector<HostTree> trees_;
   std::vector<double> maxima_;
   Limbs limbs_;
-  mx::fast::CustomKernelFunction score_, grad_, compare_, sum_, norm_, max_, quant_, totals_, split_, child_, value_, step_,
+  mx::fast::CustomKernelFunction score_, grad_, aux_, compare_, sum_, norm_, max_, quant_, totals_, split_, child_, value_, step_,
       tree_step_;
 };
 
@@ -974,10 +1125,8 @@ std::unique_ptr<DeviceTrainer> MlxHistDevice::NewTrainer(const KernelSpec& spec,
   if (n <= 0 || n != n_total_ || targets.y_dim != (spec.dist == "MVN" ? spec.size : 1)) return nullptr;
   RowInfo info;
   if (!rows::VisitRow<DevMath>(spec, Describe{&info})) return nullptr;
-  // Four or more classes and two or more dimensions do not fit the registers,
-  // and with many rows some result is damaged in nearly every run (see
-  // LoadRow): their scores stay on the host. T, with three parameters, fits.
-  if (info.k > 2 && spec.dist != "T") return nullptr;
+  if (spec.dist == "Categorical") info.kind = RowInfo::kCategorical;
+  if (spec.dist == "MVN") info.kind = RowInfo::kMvn;
   info.y_dim = static_cast<int>(targets.y_dim);
   info.size = std::max<int>(1, static_cast<int>(spec.size));
   info.guarded = spec.dist == "Beta" || spec.dist == "BetaBernoulli";

@@ -46,6 +46,18 @@ def n_threads(n_jobs):
 # ---------------------------------------------------------------------------
 
 
+_PROBED = {}  # tag -> does the kernel reproduce the class here?
+
+
+def _probed_tag(dist):
+    from ngboost_neo.distns import _generated  # pylint: disable=import-outside-toplevel
+
+    tag = dist.__dict__["_ngb_probed"]
+    if tag not in _PROBED:
+        _PROBED[tag] = _generated.kernel_matches(dist, tag[0], tag[1], "vector")
+    return tag if _PROBED[tag] else None
+
+
 def kernel_spec(est, exact=True):
     """Describe the native kernel for est.Dist / est.Score, or return None.
 
@@ -53,14 +65,18 @@ def kernel_spec(est, exact=True):
     class object itself, not a subclass) and the stock LogScore / CRPScore.
     Kernels tagged `_ngb_native` reproduce the Python class bit for bit; those
     tagged `_ngb_fast` agree with it to rounding and are used only when the
-    caller does not need the bits (`exact=False`: histogram mode).
+    caller does not need the bits (`exact=False`: histogram mode). A kernel
+    tagged `_ngb_probed` serves the exact mode once it has reproduced the class.
     """
     from ngboost_neo.scores import CRPScore, LogScore  # pylint: disable=import-outside-toplevel
 
     dist = est.Dist
     tag = dist.__dict__.get("_ngb_native")
-    if tag is None and not exact:
-        tag = dist.__dict__.get("_ngb_fast")
+    if not exact:
+        tag = dist.__dict__.get("_ngb_fast", tag)
+    elif tag is None and "_ngb_probed" in dist.__dict__:
+        # a kernel that depends on how NumPy calls BLAS: compared with the class first
+        tag = _probed_tag(dist)
     if tag is None:
         return None
     if not _registry.unmodified(dist) or not _registry.manifold_is_standard(est):

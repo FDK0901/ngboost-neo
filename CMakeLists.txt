@@ -31,7 +31,7 @@ set(NGB_CORE_SOURCES
   src/dist/registry.cc
   src/dist/categorical.cc
   src/dist/row_kernels.cc
-  src/dist/mvn.cc
+  src/dist/mvn_exact.cc
   src/boost/native_manifold.cc
   src/boost/tree_learner.cc
   src/boost/booster.cc

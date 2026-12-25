@@ -1,5 +1,5 @@
 // K-class categorical distribution: ngboost/distns/categorical.py, for any
-// number of classes (dist/rows.h has the same formulas for up to 16 classes,
+// number of classes (dist/rows.h has the same formulas for up to 100 classes,
 // which is the form the CPU and the GPU share; this one serves the rest).
 // params = logits of classes 1..K-1 (class 0 has logit 0).
 #include <cmath>

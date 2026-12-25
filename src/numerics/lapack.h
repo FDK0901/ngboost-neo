@@ -10,16 +10,33 @@
 #pragma once
 
 #include <cstdint>
+#include <stdexcept>
 
 #include "ngb/config.h"
 
 namespace ngb {
+
+// NumPy raises numpy.linalg.LinAlgError for these.
+struct LinAlgError : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
 namespace lapack {
 
 // Solve A x = b in place for one small system. `a` is n*n column-major and is
 // overwritten by its LU factors; `b` (n) is overwritten by the solution.
 // Returns LAPACK's info: 0 on success, > 0 if U is exactly singular.
 intp Gesv(intp n, double* a, double* b, intp* ipiv_scratch);
+
+// The same for nrhs right-hand sides, the columns of b (np.linalg.inv: identity).
+intp GesvMany(intp n, intp nrhs, double* a, double* b, intp* ipiv_scratch);
+
+// Products of p x p row-major matrices with the calls np.matmul makes
+// (dist/mvn_exact.cc lists them).
+void SyrkMirrored(intp p, const double* a, double* out);                      // a @ a^T
+void GemvTrans(bool row_major, intp p, const double* a, const double* x, double* out);
+void GemmTransNo(intp p, const double* a, const double* b, double* out);      // a^T @ b
+double Dot(intp n, const double* x, const double* y);
 
 // np.linalg.pinv(a) @ g for one system: `a` is k*k row-major, `g` and `out` have k
 // entries. This is what the reference falls back to when dgesv reports an exactly

@@ -737,12 +737,12 @@ struct TFixedDfFixedVarLog {
 // =============================================================================
 // K-class categorical distribution: ngboost/distns/categorical.py.
 // params = logits of classes 1..K-1 (class 0 has logit 0). This form keeps the
-// class probabilities on the stack and serves up to kMaxClasses classes; the
+// class probabilities on the stack and serves up to MaxC classes; the
 // CPU has a second form without that limit (dist/categorical.cc).
 // =============================================================================
-template <class M>
+template <class M, int MaxC>
 struct CategoricalLog {
-  enum { kMaxClasses = 16, kMaxK = kMaxClasses - 1 };
+  enum { kMaxClasses = MaxC, kMaxK = kMaxClasses - 1 };
   explicit CategoricalLog(int n_classes) : k_(n_classes) {}
   NGB_HD int n_params() const { return k_ - 1; }
 
@@ -783,6 +783,20 @@ struct CategoricalLog {
     for (int j = 0; j < m; j++)
       for (int l = 0; l < m; l++) fi[j * m + l] = -(probs[j + 1] * probs[l + 1]);
     for (int j = 0; j < m; j++) fi[j * m + j] += probs[j + 1];
+  }
+  // The metric is diag(q) - q q^T for the probabilities q of classes 1..K-1, so
+  // its inverse is diag(1 / q) + 1 1^T / q_0; applied to q - onehot(label):
+  //   [label == 0] / q_0 - [label == j] / q_j
+  NGB_HD bool Natural(const double* p, const RowT& t, double* out) const {
+    const int m = k_ - 1;
+    double probs[kMaxClasses];
+    Probs(p, probs);
+    bool ok = true;
+    for (int j = 0; j < k_; j++)
+      if (!(probs[j] > 0.0)) ok = false;
+    const double base = t.label == 0 ? 1 / probs[0] : 0.0;
+    for (int j = 0; j < m; j++) out[j] = t.label == j + 1 ? base - 1 / probs[j + 1] : base;
+    return ok;
   }
   int k_;
 };
@@ -898,7 +912,8 @@ struct BetaBernoulliLog {
 
 // =============================================================================
 // Multivariate normal with a log score, for up to MaxP dimensions:
-// ngboost/distns/multivariate_normal.py (dist/mvn.cc serves more on the CPU).
+// ngboost/distns/multivariate_normal.py (dist/mvn_exact.cc has the form that
+// reproduces the reference's bits).
 //
 // params = the p means, then the lower triangle of L row by row (the diagonal
 // through exp(.) + 1e-6); the precision matrix is L L^T. The reference uses
@@ -912,56 +927,70 @@ struct MvnLog {
   // position of L[r][c] among the parameters, less p
   NGB_HD static int At(int r, int c) { return r * (r + 1) / 2 + c; }
 
-  NGB_HD void BuildL(const double* prm, double* L) const {
+  // d = diagonal of L, eta = L^T (loc - y)
+  NGB_HD void Summaries(const double* prm, const RowT& t, double* d, double* eta) const {
     const int p = p_;
-    for (int r = 0; r < p; r++)
-      for (int c = 0; c < p; c++) {
-        double v = 0.0;
-        if (c < r) v = prm[p + At(r, c)];
-        if (c == r) v = M::Exp(prm[p + At(r, c)]) + 1e-6;
-        L[r * p + c] = v;
-      }
-  }
-  // diff = loc - y, eta = L^T diff
-  NGB_HD void Summaries(const double* prm, const RowT& t, double* L, double* diff, double* eta) const {
-    const int p = p_;
-    BuildL(prm, L);
-    for (int a = 0; a < p; a++) diff[a] = prm[a] - t.yv[a];
     for (int j = 0; j < p; j++) {
-      double acc = 0.0;
-      for (int a = j; a < p; a++) acc += L[a * p + j] * diff[a];
+      d[j] = M::Exp(prm[p + At(j, j)]) + 1e-6;
+      double acc = d[j] * (prm[j] - t.yv[j]);
+      for (int a = j + 1; a < p; a++) acc += prm[p + At(a, j)] * (prm[a] - t.yv[a]);
       eta[j] = acc;
     }
   }
   NGB_HD double Score(const double* prm, const RowT& t) const {
     const int p = p_;
-    double L[MaxP * MaxP], diff[MaxP], eta[MaxP];
-    Summaries(prm, t, L, diff, eta);
+    double d[MaxP], eta[MaxP];
+    Summaries(prm, t, d, eta);
     double s = 0.0, logdet = 0.0;
     for (int j = 0; j < p; j++) {
       s += eta[j] * eta[j];
-      logdet += M::Log(L[j * p + j]);
+      logdet += M::Log(d[j]);
     }
     return -(-0.5 * s + logdet - p * M::C().norm_pdf_logC);
   }
+  // sum_{j = c..r} L[r][j] eta[j]
+  NGB_HD double RowTimesEta(const double* prm, const double* d, const double* eta, int r, int c) const {
+    double acc = 0.0;
+    for (int j = c; j < r; j++) acc += prm[p_ + At(r, j)] * eta[j];
+    return acc + d[r] * eta[r];
+  }
   NGB_HD void DScore(const double* prm, const RowT& t, double* g) const {
     const int p = p_;
-    double L[MaxP * MaxP], diff[MaxP], eta[MaxP];
-    Summaries(prm, t, L, diff, eta);
-    for (int a = 0; a < p; a++) {  // L eta
-      double acc = 0.0;
-      for (int j = 0; j <= a; j++) acc += L[a * p + j] * eta[j];
-      g[a] = acc;
-    }
+    double d[MaxP], eta[MaxP];
+    Summaries(prm, t, d, eta);
     for (int r = 0; r < p; r++) {
-      for (int c = 0; c < r; c++) g[p + At(r, c)] = eta[c] * diff[r];
-      g[p + At(r, r)] = diff[r] * eta[r] * L[r * p + r] - 1;
+      const double diff = prm[r] - t.yv[r];
+      g[r] = RowTimesEta(prm, d, eta, r, 0);
+      for (int c = 0; c < r; c++) g[p + At(r, c)] = eta[c] * diff;
+      g[p + At(r, r)] = diff * eta[r] * d[r] - 1;
     }
+  }
+  // The metric falls into independent blocks. Means: L L^T, against a gradient
+  // L L^T (loc - y). Column c of L, with D = diag(L_cc, 1, ..., 1) and T the
+  // trailing block of L from c on: D (T T^T)^-1 D + e e^T with e = (1, 0, ...),
+  // solved by the Sherman-Morrison formula. What remains after cancelling:
+  //   mean r:   loc_r - y_r
+  //   L_cc:     (eta_c^2 - 1) / 2
+  //   L_rc:     eta_c sum_{j=c..r} L_rj eta_j - L_rc (eta_c^2 + 1) / 2
+  NGB_HD bool Natural(const double* prm, const RowT& t, double* x) const {
+    const int p = p_;
+    double d[MaxP], eta[MaxP];
+    Summaries(prm, t, d, eta);
+    for (int r = 0; r < p; r++) {
+      x[r] = prm[r] - t.yv[r];
+      for (int c = 0; c < r; c++)
+        x[p + At(r, c)] =
+            eta[c] * RowTimesEta(prm, d, eta, r, c) - prm[p + At(r, c)] * ((eta[c] * eta[c] + 1) / 2);
+      x[p + At(r, r)] = (eta[r] * eta[r] - 1) / 2;
+    }
+    return true;
   }
   NGB_HD void Metric(const double* prm, double* fi) const {
     const int p = p_, k = n_params();
     double L[MaxP * MaxP], Li[MaxP * MaxP], cov[MaxP * MaxP];
-    BuildL(prm, L);
+    for (int r = 0; r < p; r++)
+      for (int c = 0; c < p; c++)
+        L[r * p + c] = c > r ? 0.0 : (c < r ? prm[p + At(r, c)] : M::Exp(prm[p + At(r, c)]) + 1e-6);
     for (int a = 0; a < k * k; a++) fi[a] = 0.0;
     // location block: L L^T
     for (int a = 0; a < p; a++)
@@ -1002,6 +1031,20 @@ struct MvnLog {
     }
   }
   int p_;
+};
+
+// Whether a row formula has a closed-form natural gradient.
+template <class Row>
+struct HasNatural {
+  enum { value = 0 };
+};
+template <class M, int N>
+struct HasNatural<CategoricalLog<M, N> > {
+  enum { value = 1 };
+};
+template <class M, int N>
+struct HasNatural<MvnLog<M, N> > {
+  enum { value = 1 };
 };
 
 // How many target values a row formula reads.
@@ -1054,12 +1097,14 @@ bool VisitRow(const KernelSpec& spec, F&& f) {
   if (d == "T") return f(TLog<M>(npmath::Log(spec.param))), true;
   if (d == "TFixedDf") return f(TFixedDfLog<M>(spec.param)), true;
   if (d == "TFixedDfFixedVar") return f(TFixedDfFixedVarLog<M>(spec.param)), true;
-  if (d == "Categorical" && spec.size >= 2 && spec.size <= CategoricalLog<M>::kMaxClasses)
-    return f(CategoricalLog<M>(static_cast<int>(spec.size))), true;
+  if (d == "Categorical" && spec.size >= 2 && spec.size <= 16)
+    return f(CategoricalLog<M, 16>(static_cast<int>(spec.size))), true;
+  if (d == "Categorical" && spec.size > 16 && spec.size <= 100)
+    return f(CategoricalLog<M, 100>(static_cast<int>(spec.size))), true;
   if (d == "Beta") return f(BetaLog<M>()), true;
   if (d == "BetaBernoulli" && spec.size == 2) return f(BetaBernoulliLog<M>()), true;
-  if (d == "MVN" && spec.size >= 1 && spec.size <= 3) return f(MvnLog<M, 3>(static_cast<int>(spec.size))), true;
-  if (d == "MVN" && spec.size >= 4 && spec.size <= 5) return f(MvnLog<M, 5>(static_cast<int>(spec.size))), true;
+  if (d == "MVN" && spec.size >= 1 && spec.size <= 5) return f(MvnLog<M, 5>(static_cast<int>(spec.size))), true;
+  if (d == "MVN" && spec.size >= 6 && spec.size <= 16) return f(MvnLog<M, 16>(static_cast<int>(spec.size))), true;
   return false;
 }
 

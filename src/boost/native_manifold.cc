@@ -1,6 +1,7 @@
 #include "boost/native_manifold.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <mutex>
 
@@ -107,7 +108,7 @@ double NativeManifold::TotalScore(const DataRef& data, const RowSet& rows, const
   Gather(data, rows, &g);
   const intp n = rows.n, k = kernel_->n_params();
   std::vector<double> score(static_cast<size_t>(n));
-  ParallelFor(n, n_threads_, kRowChunk, [&](intp b, intp e) {
+  ParallelFor(n, KernelThreads(), kRowChunk, [&](intp b, intp e) {
     kernel_->Score(params + b * k, Slice(g.t, b), e - b, score.data() + b);
   });
   if (weights == nullptr) return NpMean(score.data(), n);
@@ -124,7 +125,7 @@ void NativeManifold::ScoreSums(const DataRef& data, const RowSet& rows, const do
   Gather(data, rows, &g);
   const intp n = rows.n, k = kernel_->n_params();
   std::vector<double> score(static_cast<size_t>(n));
-  ParallelFor(n, n_threads_, kRowChunk, [&](intp b, intp e) {
+  ParallelFor(n, KernelThreads(), kRowChunk, [&](intp b, intp e) {
     kernel_->Score(params + b * k, Slice(g.t, b), e - b, score.data() + b);
   });
   if (weights == nullptr) {
@@ -142,12 +143,20 @@ void NativeManifold::Grad(const DataRef& data, const RowSet& rows, const double*
   Gathered g;
   Gather(data, rows, &g);
   const intp n = rows.n, k = kernel_->n_params();
-  ParallelFor(n, n_threads_, kRowChunk, [&](intp b, intp e) {
+  if (natural && !exact_) {
+    std::atomic<bool> closed{true};
+    ParallelFor(n, n_threads_, kRowChunk, [&](intp b, intp e) {
+      if (closed && !kernel_->Natural(params + b * k, Slice(g.t, b), e - b, out + b * k)) closed = false;
+    });
+    if (closed) return;
+  }
+  const int threads = KernelThreads();
+  ParallelFor(n, threads, kRowChunk, [&](intp b, intp e) {
     kernel_->DScore(params + b * k, Slice(g.t, b), e - b, out + b * k);
   });
   if (!natural) return;
   std::vector<double> metric(static_cast<size_t>(n * k * k));
-  ParallelFor(n, n_threads_, kRowChunk, [&](intp b, intp e) {
+  ParallelFor(n, threads, kRowChunk, [&](intp b, intp e) {
     kernel_->Metric(params + b * k, e - b, metric.data() + b * k * k);
   });
   NaturalGradient(metric.data(), out, n, k, n_threads_, exact_);

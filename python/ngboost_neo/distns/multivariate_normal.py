@@ -220,8 +220,10 @@ def MultivariateNormal(k):
         n_params = int(k * (k + 3) / 2)
         scores = [MVNLogScore]
         multi_output = True
-        # a native kernel that agrees to rounding: used by tree_method="hist" only
+        # native kernels: one that agrees to rounding, for tree_method="hist", and one
+        # that makes the same BLAS calls as this class, for the exact mode
         _ngb_fast = ("MVN", k, None)
+        _ngb_probed = ("MVNExact", k, None)
 
         # pylint: disable=super-init-not-called
         def __init__(self, params):

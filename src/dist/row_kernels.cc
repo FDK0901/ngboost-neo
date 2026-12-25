@@ -27,6 +27,16 @@ class RowKernel final : public DistKernel {
     for (intp i = 0; i < n; i++) row_.Metric(p + i * k, out + i * k * k);
   }
 
+  bool Natural(const double* p, const Targets& t, intp n, double* out) const override {
+    if constexpr (rows::HasNatural<Row>::value) {
+      const intp k = row_.n_params();
+      bool ok = true;
+      for (intp i = 0; i < n; i++) ok = row_.Natural(p + i * k, At(t, i), out + i * k) && ok;
+      return ok;
+    }
+    return false;
+  }
+
  private:
   static rows::RowT At(const Targets& t, intp i) {
     rows::RowT r;
