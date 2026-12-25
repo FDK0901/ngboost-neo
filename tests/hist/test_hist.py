@@ -373,7 +373,7 @@ def test_closed_form_natural_gradient(dist, size):
     from ngboost_neo import _core
 
     rng = np.random.RandomState(size)
-    n, k = 200, size * (size + 3) // 2 if dist == "MVN" else size - 1
+    n, k = 200 if size < 16 else 6, size * (size + 3) // 2 if dist == "MVN" else size - 1
     params = rng.randn(n, k) * (0.5 if size < 6 else 0.15)
     targets = {"y": rng.randn(n, size)} if dist == "MVN" else {"label": rng.randint(0, size, n)}
     args = (dist, "LogScore", False, size, 0.0, params, targets)

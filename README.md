@@ -29,7 +29,7 @@ machine does not have falls back to the CPU with a warning.
 
 ## What "bit for bit" covers
 
-Verified by `tests/parity` (580 tests) against the reference at commit `bfd2e22`
+Verified by `tests/parity` (621 tests) against the reference at commit `bfd2e22`
 with NumPy 2.5.5, SciPy 1.18.1 and scikit-learn 1.10.0, on macOS arm64, on
 Linux x86-64 (two AVX2 machines, and AVX-512 under Intel's SDE emulator) and
 on Linux aarch64 (in a container):
@@ -56,20 +56,17 @@ depends on.
 ## What runs where
 
 - The boosting loop, the tree builders and the scores of the distributions
-  listed above run in C++. MultivariateNormal is the one exception in the
-  exact mode: there its Python class does the scoring (that is what matches
-  the reference bit for bit), while `hist` mode uses a native kernel that
-  agrees with it to rounding.
+  listed above run in C++ (MultivariateNormal up to 64 dimensions in the exact
+  mode and 16 in `hist` mode; its Python class serves more).
 - Anything user-supplied — another scikit-learn regressor as `Base`, a custom
   or SymPy-built distribution, a custom score, a loss monitor — is called back
   from the same loop with the reference's semantics. So are the four
   distributions with a Monte Carlo metric.
 - On a GPU a fit stays on the GPU: the parameters of every row, the scores, the
-  gradients (with the per-row solve for the natural gradient), the histograms,
+  gradients (with the per-row solve or closed form of the natural gradient), the histograms,
   the line search and the update. The host picks the splits from the histograms
   and adds up per-chunk sums. This holds for every distribution listed above
-  (MultivariateNormal up to 5 dimensions; on MLX not MultivariateNormal beyond
-  one dimension nor more than 3 classes, which are scored on the CPU),
+  (up to 100 classes, and MultivariateNormal up to 16 dimensions),
   for both scores, for censored survival data, with row and column subsampling,
   and for distributed workers. The formulas are one source file
   (`src/dist/rows.h`) compiled for the CPU and the GPU and translated to Metal.

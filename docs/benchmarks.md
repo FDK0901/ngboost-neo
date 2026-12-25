@@ -70,13 +70,15 @@ the histograms, the line search and the update. The host picks the splits from
 the histograms. Everything is queued, and the host waits only where it needs a
 result: twice per tree level.
 
-On MLX, MultivariateNormal beyond one dimension and more than 3 classes keep
-their scores on the CPU. Kernels that need more registers than the GPU has
-spill to stack memory, and on the test machine (Apple M5 Pro, macOS 27.3) that
-memory was corrupted at random, a SIMD group at a time, mostly when other programs
-used the GPU. The remaining formulas showed no such case in the tests
-(`tools/mlx_soak.py`), and every score and gradient is still computed twice and
-compared; `report["gpu_repeats"]` counts disagreements.
+On MLX, kernels that need more registers than the GPU has spill to stack
+memory, and on the test machine (Apple M5 Pro, macOS 27.3) that memory was
+corrupted at random, a SIMD group at a time, mostly when other programs used the
+GPU. The kernels are therefore written so as not to need it: small sizes are
+unrolled, and Categorical and MultivariateNormal compute one value per thread
+from the device's buffers with closed-form natural gradients. The current
+kernels showed no such case (`tools/mlx_soak.py`), and every score and gradient
+is still computed twice and compared; `report["gpu_repeats"]` counts
+disagreements.
 
 `bench/bench_device.py` on the first Linux machine and on the Mac,
 1,000,000 rows x 20 features, 10 iterations, best of two runs, CPU with all 8
@@ -93,8 +95,15 @@ threads:
 | Gamma, LogScore | 3.17 | 1.08 | 2.9x | 1.13 | 0.74 | 1.5x |
 | Poisson, LogScore | 2.15 | 1.28 | 1.7x | 1.15 | 0.72 | 1.6x |
 | Bernoulli | 2.10 | 0.86 | 2.5x | 1.06 | 0.48 | 2.2x |
-| 5 classes | 4.90 | 1.55 | 3.2x | scored on the CPU | | |
-| LogNormal survival, 30% censored | 3.41 | 1.28 | 2.6x | not measured | | |
+| 5 classes | 3.99 | 1.49 | 2.7x | 2.32 | 1.20 | 1.9x |
+| MultivariateNormal(2) | 4.27 | 1.55 | 2.8x | 2.47 | 1.09 | 2.3x |
+| MultivariateNormal(5) | 17.78 | 4.73 | 3.8x | 12.03 | 3.69 | 3.3x |
+| LogNormal survival, 30% censored | 3.41 | 1.28 | 2.6x | 2.22 | 1.21 | 1.8x |
+
+The rows for 5 classes, MultivariateNormal and survival on the Mac come from a
+later session in which the Mac's CPU and GPU were both slower (Normal: 1.26 and
+0.56); compare within a row. The exact mode fits MultivariateNormal(2) on
+20,000 x 10 in 0.36 s against 2.33 s for the reference (10 iterations, Mac).
 
 Fit time includes the starting fit of the distribution, which runs in SciPy on
 the CPU in every case; for T that is a numerical optimisation over all rows and
@@ -111,7 +120,7 @@ to 1e-4). A fit on a given device is reproducible bit for bit.
 
 `bench/scale_worker.py`, Normal / LogScore, 20 iterations, seconds in the
 boosting loop. Each test machine has one GPU, so there is no measurement of
-several equal GPUs.
+several equal GPUs; `bench/multi_gpu.sh` makes it on a machine that has them.
 
 What the collective layer costs: two workers sharing one GTX 1650 Super on
 4,000,000 x 10 take 2.54 s, one worker 2.37 s (7 % more for the same work).

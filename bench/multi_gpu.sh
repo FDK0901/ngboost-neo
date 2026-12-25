@@ -22,7 +22,15 @@ V=$PWD/tools/refenv/.venv; export PATH=$V/bin:$PATH PYTHONPATH=$PWD/python
 B=build-$([ "$BACKEND" = cuda ] && echo cuda || echo hip)
 cmake -S . -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Release -DPython_EXECUTABLE="$V/bin/python" $OPTION >/dev/null
 cmake --build "$B" | tail -1
-if [ "$BACKEND" = cuda ]; then FOUND=$(nvidia-smi -L | wc -l); else FOUND=$(rocminfo | grep -c "Device Type: *GPU"); fi
+FOUND=$(python - "$BACKEND" <<'PY'
+import sys
+from ngboost_neo import _core
+n = 0
+while not _core.device_info(f"{sys.argv[1]}:{n}")["problem"]:
+    n += 1
+print(n)
+PY
+)
 GPUS=${GPUS:-$FOUND}
 echo "$GPUS GPU(s), $ROWS x $FEATURES, $ITERS iterations"
 n=1

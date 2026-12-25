@@ -61,8 +61,11 @@ and metric agree bit for bit, and otherwise the Python class keeps doing the
 work. A different SymPy version can therefore make these two slower, never
 different.
 
-MultivariateNormal's reference code runs through batched BLAS calls; the exact
-mode leaves it to the Python class.
+MultivariateNormal's reference code multiplies and inverts stacks of matrices
+with `np.matmul` and `np.linalg.inv`. Its exact kernel (`src/dist/mvn_exact.cc`)
+makes the BLAS and LAPACK calls NumPy makes for them, in the same library and
+with the same arguments. It is compared with the Python class in the same way
+before its first use.
 
 ## One source for the CPU and the GPU
 
