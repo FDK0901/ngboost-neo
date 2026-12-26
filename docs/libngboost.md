@@ -157,6 +157,9 @@ function and quantiles for classification and MultivariateNormal).
 the reference: for every distribution, whole fits in the exact mode have the
 same losses and parameters, bit for bit, given the same `random_state` (and
 `sampling_seed` = the seed of NumPy's global state for the sampled metrics).
+In histogram mode BetaBinomial, BetaBinomialEstN, LogitNormal and
+NegativeBinomial take the metric those samples estimate exactly, on the CPU and
+on a GPU, so `sampling_seed` has no effect there (docs/parity.md).
 What to know:
 
 - Beta, Poisson, NegativeBinomial and MultivariateNormal find their starting point by

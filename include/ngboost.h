@@ -92,7 +92,8 @@ NGB_API void ngb_dataset_free(ngb_dataset* data);
  *   size                classes, trials or dimensions; 0: from the targets (trials: 1)   0
  *   fixed_df, max_df, init_df   constants of the Student t classes   3, 1000, 3
  *   n_estimators 500, learning_rate 0.01, minibatch_frac 1, col_sample 1, tol 1e-4,
- *   natural_gradient true, random_state 0, sampling_seed 0
+ *   natural_gradient true, random_state 0, sampling_seed 0 (the samples of a sampled metric:
+ *                       exact trees only, histogram mode takes those metrics exactly)
  *   early_stopping_rounds none, validation_fraction 0.1 (used when no validation set is given)
  *   n_threads 0 (all), tree_method auto | exact | hist, device cpu, max_bin 256
  *   verbose false, verbose_eval 100

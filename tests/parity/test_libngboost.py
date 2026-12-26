@@ -348,7 +348,7 @@ def test_errors():
         dataset(np.full((2, 2), np.inf))
 
 
-@pytest.mark.parametrize("name", ["Normal", "Gamma", "Categorical", "NegativeBinomial"])
+@pytest.mark.parametrize("name", ["Normal", "Gamma", "Categorical", "NegativeBinomial", "LogitNormal"])
 def test_devices(name):
     """On every device this build has: the trees of the CPU's histogram mode."""
     devices = [d for d in (b"cuda", b"rocm", b"mlx") if L.ngb_device_available(d)]
@@ -360,7 +360,22 @@ def test_devices(name):
     for d in devices:
         m = train(options(device=d.decode(), **kw), dataset(X, y))
         np.testing.assert_allclose(predict(m, X), cpu, rtol=1e-6, atol=1e-8)
-        assert bool(L.ngb_model_on_device(m)) is (name != "NegativeBinomial")  # sampled metric: scored on the CPU
+        # (with MLX a metric that is a sum over counts is scored on the CPU)
+        assert bool(L.ngb_model_on_device(m)) is (name != "NegativeBinomial" or d != b"mlx")
+
+
+@pytest.mark.parametrize("name", ["NegativeBinomial", "BetaBinomial", "BetaBinomialEstN", "LogitNormal"])
+def test_histogram_mode_draws_no_samples(name):
+    """Histogram mode takes the metric these estimate from samples exactly: the
+    seed of the samples does not matter there, and it does in exact mode."""
+    X, y = problem(name, 600)
+    kw = dict(distribution=name, n_estimators=8, size=1 if name == "BetaBinomial" else 0)
+
+    def fit(method, seed):
+        return predict(train(options(tree_method=method, sampling_seed=seed, **kw), dataset(X, y)), X)
+
+    assert fit("hist", 1).tobytes() == fit("hist", 2).tobytes()
+    assert fit("exact", 1).tobytes() != fit("exact", 2).tobytes()
 
 
 def train_together(shards, **kw):
