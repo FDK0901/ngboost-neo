@@ -69,6 +69,12 @@ worker, or a distribution without a device kernel, scores on the CPUs
 `model.fit_report_` holds the first worker's account: `device`, `on_device`,
 timings.
 
+Several workers may share one GPU, but not without risk on a GPU that also
+drives a display: on the test laptop (Radeon RX 5500M, ROCm 6.4), three to four
+processes computing at once twice kept the display server's own job waiting
+until the driver reset the GPU, which ended every process using it. One process
+per such GPU has not done that.
+
 ## What is not supported
 
 - Python callbacks (custom distributions or scores, other base learners, loss
