@@ -114,34 +114,43 @@ mode takes the mean those samples estimate (`src/dist/rows.h`):
   the step is sampled as in the exact mode; a GPU hands such a step to the CPU.
 
 So a histogram fit of these distributions draws no random numbers and is the
-same on any number of threads; a GPU computes the same metric. It costs 1 to 30
-microseconds a row on a CPU core, about what 100 samples cost.
+same on any number of threads; a GPU computes the same metric. On one CPU core
+a row costs from under a microsecond (LogitNormal, a few trials) to 10 to 60
+microseconds (a negative binomial, thousands of trials).
 
-What changes against a sampled fit, measured on `tests/parity/test_monte_carlo.py`'s
-problems (2,000 training rows, learning rate 0.05, held-out mean log-likelihood,
-sampled: mean and deviation over the seeds):
+This is a change of behaviour on the CPU too, not only on a GPU: a histogram
+fit of these four no longer follows the reference's sampled metric. What that
+does, measured on `tests/parity/test_monte_carlo.py`'s problems (2,000 training
+rows, learning rate 0.05, held-out mean log-likelihood, higher is better; the
+sampled column is the exact mode over several seeds, mean and deviation):
 
 | | 40 iterations: exact metric | sampled | 300 iterations: exact metric | sampled |
 |---|---|---|---|---|
 | LogitNormal | 1.112 | 1.053 ± 0.011 | 0.679 | 0.824 ± 0.014 |
 | BetaBinomial | -0.595 | -0.607 ± 0.024 | -0.613 | -0.657 ± 0.072 |
-| NegativeBinomial | -1.873 | -1.884 ± 0.014 | -2.022 | -2.066 ± 0.235 (one of three fits raised) |
-| BetaBinomialEstN | -2.512 | -2.543 ± 0.020 | both modes put zero probability on held-out counts above the fitted number of trials | |
+| BetaBinomialEstN | -2.512 | -2.543 ± 0.020 | -2.493 | one of three fits puts zero probability on a held-out count |
+| NegativeBinomial | -1.882 | -1.884 ± 0.014 | stops with an error at iteration 114 | one of six fits raises, another returns absurd parameters |
 
-- Without the sampling noise a step goes further: after 40 iterations the
-  exact metric is ahead in all four. After 300 iterations both LogitNormal fits
-  have overfitted (training data: 1.470 and 1.491), the one with the exact
-  metric more: 0.679 held-out against 0.824. That is the behaviour of a
-  closed-form metric: the Normal fit to `logit(y)` with exact trees, which is
-  the same model, gives 0.680. Early stopping applies as for every other
-  distribution.
+- After 40 iterations LogitNormal is clearly ahead with the exact metric; the
+  other three are within the spread of the sampled fits.
+- After 300 iterations both LogitNormal fits have overfitted (training data:
+  1.470 and 1.491), the one with the exact metric more: 0.679 held-out against
+  0.824. That is the behaviour of a closed-form metric: the Normal fit to
+  `logit(y)` with exact trees, which is the same model, gives 0.680. Early
+  stopping applies as for every other distribution.
 - BetaBinomial with one trial (the Python class) identifies only
   `alpha / (alpha + beta)`: its metric has rank one. The exact metric adds 1e-8
   to the diagonal, as every metric here does, which leaves a solve with 8
   digits; a CPU and a GPU agree to that and not to 1e-10 as elsewhere.
-- NegativeBinomial rows that look like Poisson counts are driven to very large
-  sizes (`log n` beyond 100 within 40 iterations) by the natural gradient, in
-  the reference and in both modes here.
+- NegativeBinomial diverges in long fits, in the reference and in both modes
+  here: rows that look like Poisson counts are driven to ever larger sizes
+  (`log n` beyond 100 within 40 iterations), where the reference's formula for
+  the gradient by `log n` (a product of `n` and a difference of terms of size
+  `log n`) has no correct digit left. After 100 iterations the two modes still
+  agree (-1.879 and -1.886 ± 0.018). Histogram mode then reports "The fit
+  diverged"; a sampled fit raises or goes on with parameters beyond 1e300.
+  Use early stopping or fewer iterations; a gradient that keeps its digits for
+  large sizes would remove this in histogram mode and is not implemented.
 
 ## The tree options in histogram mode
 
