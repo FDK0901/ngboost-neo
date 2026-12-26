@@ -138,6 +138,32 @@ def test_distributed_equals_single_process(device, n_workers, weighted):
         assert on_device(d), "GPU workers keep their scores on the device"
 
 
+def test_progress_lines_and_an_automatic_validation_split(device, capsys):
+    """One verbose worker among quiet ones, and workers that each hold out part
+    of their rows while the columns are sampled: they stay in step."""
+    X, y = make_data(n=3000)
+    rng = np.random.RandomState(4)
+    shards = split(X, y, None, 3, rng)
+    init = np.asarray(ngboost_neo.NGBRegressor(n_estimators=1, verbose=False).fit(X, y).init_params)
+    made = []
+
+    def make():
+        est = ngboost_neo.NGBRegressor(n_estimators=40, random_state=2, learning_rate=0.2, tree_method="hist", device=device,
+                                       col_sample=0.5, early_stopping_rounds=5, verbose=not made, verbose_eval=1)
+        made.append(est)
+        return est
+
+    models = fit_distributed(make, shards, init)
+    printed = capsys.readouterr().out
+    assert printed.count("[iter 0]") == 1
+    m = models[0]
+    assert m.best_val_loss_itr is not None
+    for other in models[1:]:
+        assert trees_of(other) == trees_of(m)
+        assert all(np.array_equal(a, b) for a, b in zip(other.col_idxs, m.col_idxs))
+        assert other.evals_result["val"]["LOGSCORE"] == m.evals_result["val"]["LOGSCORE"]
+
+
 def test_distributed_validation_early_stopping_and_row_subsampling(device):
     X, y = make_data(n=8000, seed=2)
     Xv, yv = make_data(n=2000, seed=3)

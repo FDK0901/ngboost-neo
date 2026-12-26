@@ -139,6 +139,10 @@ class RabitComm : public HostComm {
   [[nodiscard]] Result Shutdown() final;
   // ngboost-neo: leave without a handshake, after an operation has failed.
   void Abandon() noexcept;
+  // ngboost-neo: one quick attempt to tell the tracker that this worker failed
+  // (SignalError retries with pauses, which holds up a worker whose tracker has
+  // already ended the session).
+  void ReportFailure() noexcept;
 
 };
 

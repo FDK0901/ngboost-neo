@@ -97,6 +97,7 @@ NGB_API void ngb_dataset_free(ngb_dataset* data);
  *   n_threads 0 (all), tree_method auto | exact | hist, device cpu, max_bin 256
  *   verbose false, verbose_eval 100
  *   init_params         start from these values instead of a fit to the targets
+ *   n_workers, worker_rank, tracker_host, tracker_port   one worker of a distributed fit (see below)
  *   and those of scikit-learn's DecisionTreeRegressor: max_depth 3, criterion
  *   squared_error | absolute_error | poisson, splitter best | random,
  *   max_features (none, a count, a fraction with a point, sqrt, log2),
@@ -217,6 +218,32 @@ NGB_API int ngb_model_load(const char* path, const ngb_distribution* dist, const
 NGB_API int ngb_model_to_bytes(const ngb_model* model, void* out, int64_t capacity, int64_t* size);
 NGB_API int ngb_model_from_bytes(const void* bytes, int64_t size, const ngb_distribution* dist,
                                  const ngb_learner* learner, ngb_model** out);
+
+/* ---- distributed training ------------------------------------------------------- */
+
+/* Several processes, on one machine or on many, each with a share of the rows
+ * (and its own GPU, if any), build one model together:
+ *   1. one of them, or a process of its own, starts a tracker for N workers;
+ *   2. each worker calls ngb_train on its rows with the options n_workers=N,
+ *      worker_rank (0 ... N-1, all different), tracker_host and tracker_port;
+ *   3. every worker returns the same model.
+ * The tracker only introduces the workers to each other; the data moves between
+ * the workers. The options of worker 0 are used by all (except n_threads, device
+ * and verbose, which are each worker's own). Trees are histogram trees. With
+ * minibatch_frac=1 the model is the one a single process builds with
+ * tree_method=hist from the same rows. Custom distributions work if every worker
+ * is given the same one; custom base learners do not. The targets pass through
+ * the workers once, for the starting fit, unless init_params is set. */
+typedef struct ngb_tracker ngb_tracker;
+/* Listens on all interfaces on `port` (0: any free one). The workers have
+ * `timeout_seconds` to show up (0: ten minutes). */
+NGB_API int ngb_tracker_start(int64_t n_workers, int port, int timeout_seconds, ngb_tracker** out);
+NGB_API int ngb_tracker_port(const ngb_tracker* tracker);
+/* Waits until all workers have finished; an error if one of them failed or did
+ * not show up. */
+NGB_API int ngb_tracker_wait(ngb_tracker* tracker);
+/* Ends the session, if it is still running. */
+NGB_API void ngb_tracker_free(ngb_tracker* tracker);
 
 /* ---- built-in distributions --------------------------------------------------- */
 

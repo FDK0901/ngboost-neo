@@ -64,20 +64,50 @@ if(NOT WIN32)
   set_target_properties(ngbcollective PROPERTIES POSITION_INDEPENDENT_CODE ON)
 endif()
 
-# Vendored upstream numerical code (SciPy's xsf). It has to be compiled the way
-# the SciPy wheels compile it: with multiply-adds contracted on arm64 (checked
-# against the macOS and the Linux aarch64 wheels), and without on x86-64, whose
-# wheels target the baseline instruction set, which has no FMA.
-# NumPy's legacy random variates follow the same rule (NumPy's wheels).
-add_library(ngbspecial OBJECT src/numerics/special.cc src/numerics/roots.cc src/rng/legacy.cc)
-target_include_directories(ngbspecial PRIVATE include src third_party/xsf/include)
+# Vendored upstream numerical code: SciPy's xsf and root finders, and NumPy's
+# legacy random variates. Each has to be compiled the way the wheel it comes from
+# was, because a multiply-add contracted into one operation rounds differently:
+#  - SciPy: contracted within an expression on arm64 (macOS and Linux), not at all
+#    on x86-64, whose wheels target the baseline instruction set, which has no FMA;
+#  - NumPy: contracted in its macOS arm64 wheel only.
+# (Found by comparing results with the wheels: tests/parity/test_special.py and
+# test_monte_carlo.py, on macOS arm64, Linux x86-64 and Linux aarch64.)
+add_library(ngbspecial OBJECT src/numerics/special.cc src/numerics/roots.cc)
+add_library(ngbnumpyrandom OBJECT src/rng/legacy.cc)
+set(NGB_SPECIAL_FP_CONTRACT "" CACHE STRING
+    "Floating-point contraction of the code from SciPy (empty: as the SciPy wheels of this platform)")
+set(NGB_SPECIAL_CONTRACT "${NGB_SPECIAL_FP_CONTRACT}")
+set(NGB_ARM64 OFF)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64|ARM64")
-  target_compile_options(ngbspecial PRIVATE -ffp-contract=on -fno-fast-math)
-else()
-  target_compile_options(ngbspecial PRIVATE -ffp-contract=off -fno-fast-math)
+  set(NGB_ARM64 ON)
 endif()
-target_compile_options(ngbspecial PRIVATE -w)
-target_sources(ngbcore PRIVATE $<TARGET_OBJECTS:ngbspecial>)
+if(NOT NGB_SPECIAL_CONTRACT)
+  if(NOT NGB_ARM64)
+    set(NGB_SPECIAL_CONTRACT off)
+  elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 14)
+    # GCC before 14 reads "on" as "off". "fast" also contracts across statements,
+    # which changes the last bit of some special functions.
+    set(NGB_SPECIAL_CONTRACT fast)
+    message(WARNING
+      "GCC ${CMAKE_CXX_COMPILER_VERSION} cannot contract multiply-adds within expressions only "
+      "(-ffp-contract=on needs GCC 14 or Clang). On arm64 a few special functions will differ "
+      "from SciPy's in the last bit, so tree_method=\"exact\" will not reproduce the Python "
+      "reference bit for bit for the distributions that use them. Everything else is unaffected.")
+  else()
+    set(NGB_SPECIAL_CONTRACT on)
+  endif()
+endif()
+target_compile_options(ngbspecial PRIVATE -ffp-contract=${NGB_SPECIAL_CONTRACT} -fno-fast-math)
+if(APPLE AND NGB_ARM64)
+  target_compile_options(ngbnumpyrandom PRIVATE -ffp-contract=on -fno-fast-math)
+else()
+  target_compile_options(ngbnumpyrandom PRIVATE -ffp-contract=off -fno-fast-math)
+endif()
+foreach(t ngbspecial ngbnumpyrandom)
+  target_include_directories(${t} PRIVATE include src third_party/xsf/include)
+  target_compile_options(${t} PRIVATE -w)
+endforeach()
+target_sources(ngbcore PRIVATE $<TARGET_OBJECTS:ngbspecial> $<TARGET_OBJECTS:ngbnumpyrandom>)
 if(NOT WIN32)
   target_sources(ngbcore PRIVATE $<TARGET_OBJECTS:ngbcollective>)
 else()
@@ -198,20 +228,31 @@ if(NGB_BUILD_LIB OR NGB_BUILD_TESTS)
   endif()
   # static: one archive with everything in it, for a single self-contained program
   add_library(ngboost_static STATIC ${NGB_API_SOURCES} ${NGB_CORE_SOURCES} $<TARGET_OBJECTS:ngbspecial>
+    $<TARGET_OBJECTS:ngbnumpyrandom>
     $<TARGET_OBJECTS:ngbcollective>)
   target_compile_definitions(ngboost_static PUBLIC NGB_STATIC)
   target_link_libraries(ngboost_static PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
   if(APPLE)
     target_link_libraries(ngboost_static PUBLIC "-framework Accelerate")
   endif()
+  # the command-line program: train, predict, and the tracker of a distributed fit
+  add_executable(ngboost_cli src/api/cli.cc)
+  set_target_properties(ngboost_cli PROPERTIES OUTPUT_NAME ngboost)
+  if(NGB_USE_CUDA OR NGB_USE_HIP OR NGB_USE_MLX)
+    target_link_libraries(ngboost_cli PRIVATE ngboost)
+  else()
+    target_link_libraries(ngboost_cli PRIVATE ngboost_static)
+  endif()
+  target_compile_options(ngboost_cli PRIVATE -Wall -Wextra)
   foreach(t ngboost ngboost_static)
     target_include_directories(${t} PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
       $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}> PRIVATE src)
     target_compile_definitions(${t} PRIVATE NGB_VERSION="${NGB_LIB_VERSION}")
     target_compile_options(${t} PRIVATE ${NGB_FP_FLAGS} -Wall -Wextra)
   endforeach()
-  install(TARGETS ngboost ngboost_static EXPORT ngboostTargets
-    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+  install(TARGETS ngboost ngboost_static ngboost_cli EXPORT ngboostTargets
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
   install(FILES include/ngboost.h include/ngboost.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
   install(EXPORT ngboostTargets NAMESPACE ngboost:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ngboost
     FILE ngboostTargets.cmake)

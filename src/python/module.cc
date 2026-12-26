@@ -597,6 +597,14 @@ NB_MODULE(_core, m) {
           row_rng = std::make_unique<ngb::MT19937>(row_seed);
           c.comm = comm.get();
         }
+        // An error on this worker ends the session for all of them.
+        struct FailTogether {
+          std::unique_ptr<ngb::Communicator>& comm;
+          int before = std::uncaught_exceptions();
+          ~FailTogether() {
+            if (comm && std::uncaught_exceptions() > before) comm->Fail();
+          }
+        } fail_together{comm};
 
         PyBridge bridge(bridge_obj);
         const PyDataset* val = val_opt.has_value() ? *val_opt : nullptr;

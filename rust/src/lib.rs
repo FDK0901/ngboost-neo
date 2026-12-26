@@ -236,6 +236,7 @@ handle!(DatasetHandle, ngb_dataset, ngb_dataset_free);
 handle!(OptionsHandle, ngb_options, ngb_options_free);
 handle!(ModelHandle, ngb_model, ngb_model_free);
 handle!(DistHandle, ngb_dist, ngb_dist_free);
+handle!(TrackerHandle, ngb_tracker, ngb_tracker_free);
 
 /// Features with their targets, events and weights. The data is copied.
 pub struct Dataset(DatasetHandle);
@@ -788,6 +789,43 @@ impl Model {
             .y_dim
             .store(model.target_dim(), Ordering::Relaxed);
         Ok(model)
+    }
+}
+
+/// The meeting point of the workers of one distributed fit.
+///
+/// Each worker, in this process or in others, trains on its own rows with the
+/// options `n_workers`, `worker_rank` (all different, from 0), `tracker_host` and
+/// `tracker_port`, and every worker ends with the same model. The session ends
+/// when the tracker is dropped.
+pub struct Tracker(TrackerHandle);
+
+impl Tracker {
+    /// Listens on a free port for `n_workers` workers, which have ten minutes to
+    /// show up.
+    pub fn start(n_workers: usize) -> Result<Self> {
+        Self::with(n_workers, 0, std::time::Duration::from_secs(600))
+    }
+    /// Listens on the given port (0: a free one), waiting at most `timeout` for
+    /// the workers to show up.
+    pub fn with(n_workers: usize, port: u16, timeout: std::time::Duration) -> Result<Self> {
+        let mut h = TrackerHandle(ptr::null_mut());
+        let seconds = timeout.as_secs().clamp(1, i32::MAX as u64) as c_int;
+        // SAFETY: a valid out pointer.
+        check(unsafe {
+            ffi::ngb_tracker_start(n_workers as i64, port as c_int, seconds, &mut h.0)
+        })?;
+        Ok(Tracker(h))
+    }
+    /// The port the workers connect to.
+    pub fn port(&self) -> u16 {
+        // SAFETY: a valid handle.
+        unsafe { ffi::ngb_tracker_port((self.0).0) as u16 }
+    }
+    /// Waits for the workers to finish; an error if one of them failed.
+    pub fn wait(&mut self) -> Result<()> {
+        // SAFETY: a valid handle, used exclusively.
+        check(unsafe { ffi::ngb_tracker_wait((self.0).0) })
     }
 }
 

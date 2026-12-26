@@ -16,6 +16,9 @@
 #include "rng/legacy.h"
 
 namespace ngb {
+
+class Communicator;
+
 namespace api {
 
 // An error with the code the C interface returns for it.
@@ -68,6 +71,7 @@ struct Estimator {
   bool on_device = false;
 
   bool native() const { return !custom_dist; }
+  // With the option n_workers: as one worker of a distributed fit.
   void Fit(const Dataset& train, const Dataset* val, const ngb_callbacks* callbacks);
   void PredictParams(const Dataset& x, intp max_iter, int n_threads, double* out) const;
   double Score(const Dataset& data, intp max_iter, int n_threads) const;
@@ -78,6 +82,10 @@ struct Estimator {
   static std::unique_ptr<Estimator> Load(const std::string& bytes, const ngb_distribution* dist,
                                          const ngb_learner* learner);
 };
+
+// `comm`: the group of workers this fit is a part of, or null.
+void FitWith(Estimator* e, Communicator* comm, const Dataset& train, const Dataset* val,
+             const ngb_callbacks* callbacks);
 
 std::unique_ptr<Estimator> NewEstimator(const Options& options, const ngb_distribution* dist,
                                         const ngb_learner* learner);

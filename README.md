@@ -88,8 +88,9 @@ to resolve to this package with the optional `ngboost-neo-compat` package
 
 The core is also a library that needs no Python, **libngboost**, with a C
 interface, a C++ header and a Rust crate: training, prediction, distribution
-functions, custom distributions and base learners, CPU and GPU. A model trained in
-Python can be exported to it.
+functions, custom distributions and base learners, CPU and GPU, and distributed
+training over a tracker that any launcher can start (a command-line program,
+`ngboost`, comes with it). A model trained in Python can be exported to it.
 
 ```sh
 cmake -S . -B build-lib -DNGB_BUILD_PYTHON=OFF -DNGB_BUILD_LIB=ON && cmake --build build-lib

@@ -4,6 +4,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
+#include <thread>
 
 #include "ngboost.hpp"
 
@@ -127,6 +129,40 @@ struct StumpLearner : ngboost::Learner {
     return f;
   }
 };
+
+using OptionList = std::vector<std::pair<std::string, ngboost::Value>>;
+using Adjust = std::function<void(int rank, ngboost::Options*, ngboost::Extras*)>;
+
+// One model per shard, each trained in its own thread as a worker of one group.
+// Processes on other machines would do the same.
+std::vector<std::unique_ptr<ngboost::Model>> Together(const OptionList& options,
+                                                      const std::vector<const ngboost::Dataset*>& shards,
+                                                      std::vector<std::string>* errors, const Adjust& adjust = nullptr) {
+  const int n = static_cast<int>(shards.size());
+  ngboost::Tracker tracker(n, 0, 60);
+  std::vector<std::unique_ptr<ngboost::Model>> models(shards.size());
+  errors->assign(shards.size(), "");
+  std::vector<std::thread> threads;
+  for (int r = 0; r < n; r++)
+    threads.emplace_back([&, r] {
+      try {
+        ngboost::Options o;
+        for (const auto& kv : options) o.set(kv.first, kv.second);
+        o.set("n_workers", n).set("worker_rank", r).set("tracker_port", tracker.port()).set("n_threads", 2);
+        ngboost::Extras extras;
+        if (adjust) adjust(r, &o, &extras);
+        models[static_cast<std::size_t>(r)] =
+            std::make_unique<ngboost::Model>(ngboost::Model::train(o, *shards[static_cast<std::size_t>(r)], extras));
+      } catch (const std::exception& e) {
+        (*errors)[static_cast<std::size_t>(r)] = e.what();
+      }
+    });
+  for (std::thread& t : threads) t.join();
+  bool failed = false;
+  for (const std::string& e : *errors) failed = failed || !e.empty();
+  if (!failed) tracker.wait();
+  return models;
+}
 
 }  // namespace
 
@@ -257,6 +293,87 @@ int main() {
   CHECK(Message([&] { ngboost::Model::train(few, train, loud); }) == "from the callback");
   loud.on_iteration = [](std::int64_t i, double, double) { return i < 2; };
   CHECK(ngboost::Model::train(few, train, loud).n_iterations() == 3);
+
+  // ---- distributed: three workers hold the rows of `train` between them ----
+  {
+    const std::size_t cut[4] = {0, 250, 300, 800};
+    std::vector<ngboost::Dataset> parts;
+    Vec weights(800);
+    for (std::size_t i = 0; i < 800; i++) weights[i] = 0.5 + static_cast<double>(i % 5);
+    for (int r = 0; r < 3; r++) {
+      parts.emplace_back(Vec(a.x.begin() + static_cast<std::ptrdiff_t>(cut[r] * kP), a.x.begin() + static_cast<std::ptrdiff_t>(cut[r + 1] * kP)), kP);
+      parts.back().target(Vec(a.y.begin() + static_cast<std::ptrdiff_t>(cut[r]), a.y.begin() + static_cast<std::ptrdiff_t>(cut[r + 1])));
+    }
+    const std::vector<const ngboost::Dataset*> shards{&parts[0], &parts[1], &parts[2]};
+    std::vector<std::string> errors;
+    auto same = [&](const std::vector<std::unique_ptr<ngboost::Model>>& models) {
+      for (const std::string& e : errors) CHECK(e.empty());
+      for (const auto& m : models) CHECK(m->predict_params(test) == models[0]->predict_params(test));
+    };
+
+    // the model of one process with the same rows, bit for bit
+    const OptionList common{{"n_estimators", 25}, {"learning_rate", 0.1}, {"col_sample", 0.7}, {"tree_method", "hist"}};
+    auto models = Together(common, shards, &errors);
+    same(models);
+    ngboost::Options single;
+    for (const auto& kv : common) single.set(kv.first, kv.second);
+    const auto one = ngboost::Model::train(single, train);
+    CHECK(models[0]->predict_params(test) == one.predict_params(test));
+    CHECK(std::fabs(models[1]->train_loss().back() - one.train_loss().back()) < 1e-9);
+    models[2]->save(path);
+    CHECK(ngboost::Model::load(path).predict_params(test) == one.predict_params(test));
+
+    // every worker holds out rows of its own while the columns are sampled; a
+    // verbose worker among quiet ones; rows sampled on every worker
+    int lines = 0;
+    models = Together({{"n_estimators", 60}, {"learning_rate", 0.3}, {"col_sample", 0.5}, {"minibatch_frac", 0.8},
+                       {"early_stopping_rounds", 4}, {"verbose_eval", 1}},
+                      shards, &errors, [&](int rank, ngboost::Options* o, ngboost::Extras* extras) {
+                        o->set("verbose", rank == 1);
+                        extras->log = [&lines](const char*) { lines++; };
+                      });
+    same(models);
+    CHECK(models[0]->n_iterations() < 60 && models[0]->best_iteration() >= 0 && lines >= models[0]->n_iterations() - 1);
+    CHECK(models[2]->val_loss() == models[0]->val_loss());
+
+    // one worker is watched and stops the fit: they all stop there
+    models = Together(common, shards, &errors, [](int rank, ngboost::Options*, ngboost::Extras* extras) {
+      if (rank == 2) extras->on_iteration = [](std::int64_t i, double, double) { return i < 6; };
+    });
+    same(models);
+    for (const auto& m : models) CHECK(m->n_iterations() == 7);
+
+    // classes that one worker has never seen; a custom distribution on every worker
+    std::vector<ngboost::Dataset> labelled;
+    for (int r = 0; r < 3; r++) {
+      labelled.emplace_back(Vec(a.x.begin() + static_cast<std::ptrdiff_t>(cut[r] * kP), a.x.begin() + static_cast<std::ptrdiff_t>(cut[r + 1] * kP)), kP);
+      Vec y;
+      for (std::size_t i = cut[r]; i < cut[r + 1]; i++) y.push_back(r == 1 ? static_cast<double>(i % 2) : static_cast<double>(i % 4));
+      labelled.back().target(y);
+    }
+    models = Together({{"distribution", "Categorical"}, {"n_estimators", 8}}, {&labelled[0], &labelled[1], &labelled[2]}, &errors);
+    same(models);
+    CHECK(models[1]->n_classes() == 4);
+    models = Together({{"n_estimators", 10}, {"learning_rate", 0.1}}, shards, &errors,
+                      [](int, ngboost::Options*, ngboost::Extras* extras) { extras->distribution = std::make_shared<MyLaplace>(); });
+    same(models);
+    CHECK(models[0]->train_loss().back() < models[0]->train_loss().front());
+
+    // one worker cannot go on: all of them end with an error, none waits
+    ngboost::Dataset narrow(Vec(300, 1.0), 3);
+    narrow.target(Vec(100, 0.5));
+    Together(common, {&parts[0], &narrow, &parts[2]}, &errors);
+    for (const std::string& e : errors) CHECK(!e.empty());
+    CHECK(Has(errors[1], "different numbers of features"));
+    Together(common, shards, &errors, [](int rank, ngboost::Options*, ngboost::Extras* extras) {
+      if (rank == 0) extras->on_iteration = [](std::int64_t i, double, double) -> bool {
+        if (i == 3) throw std::runtime_error("worker 0 gives up");
+        return true;
+      };
+    });
+    CHECK(errors[0] == "worker 0 gives up" && !errors[1].empty() && !errors[2].empty());
+    CHECK(Has(Message([&] { ngboost::Model::train({{"n_workers", 2}, {"worker_rank", 2}}, train); }), "below n_workers"));
+  }
 
   // errors
   CHECK(Has(Message([] { ngboost::Options{{"nope", 1}}; }), "unknown option"));

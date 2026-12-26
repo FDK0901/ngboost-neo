@@ -350,6 +350,75 @@ def test_devices(name):
         assert bool(L.ngb_model_on_device(m)) is (name != "NegativeBinomial")  # sampled metric: scored on the CPU
 
 
+def train_together(shards, **kw):
+    """One library worker per shard (threads here), joined by a tracker."""
+    import threading
+
+    n, tracker = len(shards), P()
+    ok(L.ngb_tracker_start(I64(n), 0, 60, C.byref(tracker)))
+    models, errors = [None] * n, [None] * n
+
+    def work(rank):
+        try:
+            o = options(n_workers=n, worker_rank=rank, tracker_port=L.ngb_tracker_port(tracker), n_threads=2, **kw)
+            models[rank] = train(o, dataset(*shards[rank]))
+        except NgbError as e:
+            errors[rank] = e
+
+    threads = [threading.Thread(target=work, args=(r,)) for r in range(n)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    if any(errors):
+        L.ngb_tracker_free(tracker)
+        raise next(e for e in errors if e)
+    ok(L.ngb_tracker_wait(tracker))
+    L.ngb_tracker_free(tracker)
+    return models
+
+
+@pytest.mark.parametrize("name", ["Normal", "T", "Gamma", "Weibull", "LogNormal", "Categorical", "Laplace"])
+def test_distributed_equals_the_python_model(name):
+    """Library workers build the model that the Python package builds in one
+    process with tree_method="hist": same starting point, trees and steps."""
+    import ngboost_neo
+    import ngboost_neo.distns as ND
+
+    X, y = problem(name, 900)
+    w = np.random.RandomState(3).rand(900) + 0.5
+    cuts = [0, 200, 550, 900]
+    shards = [(X[a:b], y[a:b], None, w[a:b]) for a, b in zip(cuts, cuts[1:])]
+    kw = dict(n_estimators=12, learning_rate=0.1, col_sample=0.6, random_state=4)
+    models = train_together(shards, distribution=name, **kw)
+    Est = ngboost_neo.NGBClassifier if name in CLASSES else ngboost_neo.NGBRegressor
+    dist = ND.k_categorical(4) if name == "Categorical" else getattr(ND, name)
+    ref = Est(Dist=dist, tree_method="hist", verbose=False, **kw).fit(X, y, sample_weight=w)
+    want = np.ascontiguousarray(ref.pred_param(X)).tobytes()
+    for m in models:
+        assert predict(m, X).tobytes() == want
+    init = np.empty(L.ngb_model_n_params(models[0]))
+    ok(L.ngb_model_init_params(models[0], ptr(init)))
+    assert init.tobytes() == np.asarray(ref.init_params, dtype=float).ravel().tobytes()
+
+
+def test_distributed_survival_and_failures():
+    import ngboost_neo
+    import ngboost_neo.distns as ND
+
+    X, y = problem("LogNormal", 600)
+    event = np.random.RandomState(2).randint(0, 2, 600)
+    # only the first worker has censored rows
+    shards = [(X[:300], y[:300], event[:300]), (X[300:], y[300:])]
+    models = train_together(shards, distribution="LogNormal", n_estimators=8)
+    all_events = np.r_[event[:300], np.ones(300, dtype=int)]
+    ref = ngboost_neo.NGBSurvival(Dist=ND.LogNormal, tree_method="hist", n_estimators=8, verbose=False, random_state=0)
+    ref.fit(X, y, all_events)
+    assert predict(models[1], X).tobytes() == np.ascontiguousarray(ref.pred_param(X)).tobytes()
+    with pytest.raises(NgbError, match="targets > 0|lost the connection|starting fit"):
+        train_together([(X[:300], y[:300]), (X[300:], -y[300:])], distribution="Gamma", n_estimators=3)
+    with pytest.raises(NgbError, match="exact"):
+        train_together(shards[:1], tree_method="exact")
+
+
 # ---- distribution functions ---------------------------------------------------
 
 SCIPY = {

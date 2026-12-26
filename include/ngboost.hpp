@@ -500,6 +500,24 @@ class Model {
   detail::Handle<ngb_model, ngb_model_free> h_;
 };
 
+// The meeting point of the workers of one distributed fit (ngboost.h says how
+// the workers are started). It ends its session when it goes out of scope.
+class Tracker {
+ public:
+  // port 0: any free one; the workers have timeout_seconds to show up (0: ten minutes)
+  explicit Tracker(std::int64_t n_workers, int port = 0, int timeout_seconds = 0) {
+    ngb_tracker* t = nullptr;
+    detail::Check(ngb_tracker_start(n_workers, port, timeout_seconds, &t));
+    h_.reset(t);
+  }
+  int port() const { return ngb_tracker_port(h_.get()); }
+  // Waits for the workers to finish; throws if one of them failed.
+  void wait() { detail::Check(ngb_tracker_wait(h_.get())); }
+
+ private:
+  detail::Handle<ngb_tracker, ngb_tracker_free> h_;
+};
+
 inline std::string version() { return ngb_version(); }
 inline bool device_available(const std::string& device) { return ngb_device_available(device.c_str()) != 0; }
 

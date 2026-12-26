@@ -32,6 +32,9 @@ class Communicator {
   virtual void Broadcast(void* data, size_t bytes) = 0;
   // Rank 0 receives every worker's buffer, in rank order; the others get none.
   virtual std::vector<std::vector<std::uint8_t>> Gather(const void* data, size_t bytes) = 0;
+  // After an error on this worker: it will leave without the closing handshake,
+  // so that the other workers and the hub see the session as failed.
+  virtual void Fail() {}
 };
 
 // Joins worker `rank` of `size` to the group the hub introduces.
@@ -41,7 +44,9 @@ std::unique_ptr<Communicator> ConnectToHub(const std::string& host, int port, in
 // training data, it only tells every worker how to reach its peers.
 class Hub {
  public:
-  explicit Hub(int n_workers);  // listens on all interfaces, on a free port
+  // Listens on all interfaces, on `port` (0: a free one). Workers have
+  // `timeout_seconds` to show up.
+  explicit Hub(int n_workers, int port = 0, int timeout_seconds = 600);
   ~Hub();
   Hub(const Hub&) = delete;
   Hub& operator=(const Hub&) = delete;

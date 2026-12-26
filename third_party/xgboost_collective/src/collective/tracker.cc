@@ -347,13 +347,10 @@ Result RabitTracker::Bootstrap(std::vector<WorkerProxy>* p_workers) {
               continue;
             }
             case proto::CMD::kError: {
-              if (state.during_restart) {
-                // Ignore further errors.
-                continue;
-              }
-              state.Error();
-              rc = handle_error(worker);
-              continue;
+              // ngboost-neo: workers are not restarted, so a failed worker ends
+              // the session (upstream waits for it to come back). The others find
+              // out from its closed sockets.
+              return Fail("A worker reported an error: " + worker.Msg(), this->Stop());
             }
             case proto::CMD::kPrint: {
               LOG(CONSOLE) << worker.Msg();

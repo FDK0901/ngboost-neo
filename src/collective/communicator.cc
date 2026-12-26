@@ -87,9 +87,14 @@ class PeerCommunicator final : public Communicator {
     } catch (...) {
       failed_ = true;
     }
-    if (failed_) comm_->Abandon();
+    if (failed_) {
+      // tell the hub, which ends the session; the peers see the closed sockets
+      comm_->ReportFailure();
+      comm_->Abandon();
+    }
   }
   int rank() const override { return rank_; }
+  void Fail() override { failed_ = true; }
   int size() const override { return size_; }
 
   void SumI64(std::int64_t* data, size_t n) override { Combine(kSumI64, data, n); }
@@ -203,13 +208,14 @@ struct Hub::Impl {
   std::string error;
 };
 
-Hub::Hub(int n_workers) : impl_(new Impl) {
+Hub::Hub(int n_workers, int port, int timeout_seconds) : impl_(new Impl), port_(port) {
   if (n_workers < 1) throw std::invalid_argument("a hub needs at least one worker");
   if (n_workers == 1) return;  // a single worker has no peers to find
   xgboost::Json config{xgboost::Object{}};
   config["host"] = xgboost::String{"0.0.0.0"};
   config["n_workers"] = xgboost::Integer{n_workers};
-  config["timeout"] = xgboost::Integer{600};  // for the workers to show up
+  config["port"] = xgboost::Integer{port};
+  config["timeout"] = xgboost::Integer{timeout_seconds};  // for the workers to show up
   config["sortby"] = xgboost::Integer{static_cast<std::int64_t>(xc::Tracker::SortBy::kTask)};
   impl_->tracker = std::make_unique<xc::RabitTracker>(config);
   port_ = impl_->tracker->Port();

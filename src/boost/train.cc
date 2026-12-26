@@ -30,8 +30,22 @@ std::shared_ptr<HistContext> MakeHistContext(const FeatureMatrix& features, int 
   return context;
 }
 
-FitOutput Train(const TrainJob& job, const FitHooks& hooks, TrainReport* report) {
-  const BoosterConfig& c = job.config;
+FitOutput Train(const TrainJob& job, const FitHooks& given, TrainReport* report) {
+  BoosterConfig c = job.config;
+  FitHooks hooks = given;
+  if (c.comm != nullptr) {
+    // A progress line takes a collective call (the norm of the gradient over all
+    // workers), so the workers make it together or not at all. Those that were
+    // not asked for progress stay silent.
+    double any = c.verbose ? 1.0 : 0.0;
+    c.comm->MaxF64(&any, 1);
+    if (!c.verbose) {
+      hooks.on_verbose = nullptr;
+      hooks.on_message = nullptr;
+    }
+    c.verbose = any != 0.0;
+    if (!hooks.on_verbose) hooks.on_verbose = [](intp, double, double, double, double) {};
+  }
   Manifold* manifold = job.manifold;
   const DataRef& train = job.train;
   const double* w = job.weight;

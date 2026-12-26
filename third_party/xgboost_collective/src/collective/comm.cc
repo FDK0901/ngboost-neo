@@ -472,6 +472,21 @@ RabitComm::~RabitComm() noexcept(false) {
   return rc;
 }
 
+void RabitComm::ReportFailure() noexcept {
+  if (!this->IsDistributed()) return;
+  try {
+    TCPSocket tracker;
+    auto rc = Success() << [&] {
+      return ConnectTrackerImpl(this->TrackerInfo(), std::chrono::seconds{5}, 1, this->task_id_, &tracker,
+                                this->Rank(), this->World());
+    } << [&] {
+      return proto::ErrorCMD{}.WorkerSend(&tracker, Fail("a worker failed"));
+    };
+    (void)rc;
+  } catch (...) {
+  }
+}
+
 void RabitComm::Abandon() noexcept {
   if (!this->IsDistributed()) return;
   auto const port = error_port_;

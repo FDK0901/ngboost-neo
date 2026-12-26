@@ -759,6 +759,12 @@ class NGBoost:
         # This will overwrite any X_val and Y_val values passed by the user directly.
         if self.early_stopping_rounds is not None:
             early_stopping_rounds = self.early_stopping_rounds
+            split_rng = self._rng
+            if self.__dict__.get("_collective") is not None:
+                # A worker of a distributed fit splits its own rows. The generator
+                # all workers share (it draws the columns of every iteration) must
+                # not move by a number of draws that depends on this worker's rows.
+                split_rng = np.random.RandomState([int(self._collective["row_seed"]), 1])
             if X_val is None and Y_val is None:
                 print(
                     f"early_stopping_rounds is set to {early_stopping_rounds} but no validation set is provided creating val set with {self.validation_fraction} of the training data"
@@ -771,7 +777,7 @@ class NGBoost:
                         X,
                         Y,
                         test_size=self.validation_fraction,
-                        random_state=self._rng,
+                        random_state=split_rng,
                     )
 
                 else:
@@ -790,7 +796,7 @@ class NGBoost:
                         Y,
                         sample_weight,
                         test_size=self.validation_fraction,
-                        random_state=self._rng,
+                        random_state=split_rng,
                     )
             elif X_val is not None and Y_val is not None:
                 if sample_weight is not None and val_sample_weight is None:

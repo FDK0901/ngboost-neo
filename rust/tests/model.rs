@@ -417,6 +417,55 @@ fn errors_and_panics() {
 }
 
 #[test]
+fn distributed() {
+    // three workers with a share of the rows each; here they are threads
+    let (x, y) = data(900, 1);
+    let shards: Vec<Dataset> = (0..3)
+        .map(|r| {
+            Dataset::dense(&x[r * 300 * P..(r + 1) * 300 * P], P)
+                .unwrap()
+                .with_target(&y[r * 300..(r + 1) * 300])
+                .unwrap()
+        })
+        .collect();
+    let base = || {
+        options(20)
+            .set("tree_method", "hist")
+            .unwrap()
+            .set("col_sample", 0.75)
+            .unwrap()
+    };
+    let mut tracker = Tracker::with(3, 0, std::time::Duration::from_secs(60)).unwrap();
+    let port = tracker.port();
+    let models: Vec<Model> = std::thread::scope(|s| {
+        let workers: Vec<_> = shards
+            .iter()
+            .enumerate()
+            .map(|(rank, shard)| {
+                s.spawn(move || {
+                    let o = base()
+                        .set("n_workers", 3)
+                        .unwrap()
+                        .set("worker_rank", rank)
+                        .unwrap();
+                    Model::train(&o.set("tracker_port", port as u32).unwrap(), shard).unwrap()
+                })
+            })
+            .collect();
+        workers.into_iter().map(|w| w.join().unwrap()).collect()
+    });
+    tracker.wait().unwrap();
+    let all = Dataset::dense(&x, P).unwrap().with_target(&y).unwrap();
+    let single = Model::train(&base(), &all)
+        .unwrap()
+        .predict_params(&all)
+        .unwrap();
+    for m in &models {
+        assert_eq!(m.predict_params(&all).unwrap(), single);
+    }
+}
+
+#[test]
 fn shared_between_threads() {
     let (train, test) = (set(300, 1), set(100, 2));
     let model = Model::train(&options(10), &train).unwrap();

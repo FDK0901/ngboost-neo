@@ -12,6 +12,7 @@
 #include "boost/native_manifold.h"
 #include "boost/train.h"
 #include "boost/tree_learner.h"
+#include "collective/communicator.h"
 #include "core/device.h"
 #include "core/parallel.h"
 #include "dist/start.h"
@@ -86,6 +87,10 @@ const OptionInfo kOptions[] = {
     {"ccp_alpha", Type::kReal, "0", 0, kNoLimit},
     {"monotonic_cst", Type::kInts, "none", 0, 0},
     {"tree_random_state", Type::kInt, "none", 0, 4294967295.0},
+    {"n_workers", Type::kInt, "0", 0, 1e6},
+    {"worker_rank", Type::kInt, "0", 0, 1e6},
+    {"tracker_host", Type::kText, "127.0.0.1", 0, 0},
+    {"tracker_port", Type::kInt, "0", 0, 65535},
 };
 
 const OptionInfo& FindOption(const std::string& key) {
@@ -527,8 +532,6 @@ Targets ViewOf(const TargetStore& s) {
   return t;
 }
 
-struct Stopped {};  // the user asked to stop and keep the model
-
 }  // namespace
 
 std::unique_ptr<Estimator> NewEstimator(const Options& options, const ngb_distribution* dist,
@@ -554,40 +557,218 @@ std::unique_ptr<Estimator> NewEstimator(const Options& options, const ngb_distri
   return e;
 }
 
-void Estimator::Fit(const Dataset& train_in, const Dataset* val, const ngb_callbacks* callbacks) {
+namespace {
+
+// Options that belong to one worker of a distributed fit; the others are rank 0's.
+const char* const kWorkerOptions[] = {"n_workers", "worker_rank", "tracker_host", "tracker_port",
+                                      "n_threads",  "device",      "verbose"};
+bool IsWorkerOption(const std::string& key) {
+  for (const char* k : kWorkerOptions)
+    if (key == k) return true;
+  return false;
+}
+
+// Gives every worker the options of rank 0, so that the workers cannot disagree
+// about the model they are building.
+void ShareOptions(Communicator* comm, Options* options) {
+  std::string packed;
+  auto put = [&packed](const std::string& s) {
+    const std::int64_t n = static_cast<std::int64_t>(s.size());
+    packed.append(reinterpret_cast<const char*>(&n), sizeof n);
+    packed.append(s);
+  };
+  if (comm->rank() == 0)
+    for (const auto& kv : options->values)
+      if (!IsWorkerOption(kv.first)) {
+        put(kv.first);
+        put(kv.second);
+      }
+  std::int64_t size = static_cast<std::int64_t>(packed.size());
+  comm->Broadcast(&size, sizeof size);
+  packed.resize(static_cast<size_t>(size));
+  if (size > 0) comm->Broadcast(&packed[0], packed.size());
+  if (comm->rank() == 0) return;
+  Options shared;
+  size_t at = 0;
+  auto take = [&]() {
+    std::int64_t n = 0;
+    if (packed.size() - at < sizeof n) throw Error(NGB_RUNTIME, "collective: malformed options");
+    std::memcpy(&n, packed.data() + at, sizeof n);
+    at += sizeof n;
+    if (n < 0 || static_cast<std::uint64_t>(n) > packed.size() - at)
+      throw Error(NGB_RUNTIME, "collective: malformed options");
+    at += static_cast<size_t>(n);
+    return packed.substr(at - static_cast<size_t>(n), static_cast<size_t>(n));
+  };
+  while (at < packed.size()) {
+    const std::string key = take();
+    shared.Set(key, take());
+  }
+  for (const auto& kv : options->values)
+    if (IsWorkerOption(kv.first)) shared.values[kv.first] = kv.second;
+  *options = shared;
+}
+
+// The targets of all workers, in rank order, as rank 0 sees them (others: empty).
+std::unique_ptr<Dataset> GatherTargets(Communicator* comm, const Dataset& mine) {
+  std::string packed;
+  const std::int64_t head[2] = {mine.n, mine.event.empty() ? 0 : 1};
+  packed.append(reinterpret_cast<const char*>(head), sizeof head);
+  packed.append(reinterpret_cast<const char*>(mine.y.data()), mine.y.size() * sizeof(double));
+  packed.append(reinterpret_cast<const char*>(mine.event.data()), mine.event.size());
+  const std::vector<std::vector<std::uint8_t>> parts = comm->Gather(packed.data(), packed.size());
+  if (comm->rank() != 0) return nullptr;
+  auto all = std::make_unique<Dataset>();
+  all->y_dim = mine.y_dim;
+  bool any_event = false;
+  for (const auto& part : parts) {
+    std::int64_t h[2];
+    std::memcpy(h, part.data(), sizeof h);
+    any_event = any_event || h[1] != 0;
+  }
+  for (const auto& part : parts) {
+    std::int64_t h[2];
+    std::memcpy(h, part.data(), sizeof h);
+    const size_t values = static_cast<size_t>(h[0] * mine.y_dim);
+    if (part.size() != sizeof h + values * sizeof(double) + (h[1] != 0 ? static_cast<size_t>(h[0]) : 0))
+      throw Error(NGB_RUNTIME, "collective: malformed targets");
+    const size_t before = all->y.size();
+    all->y.resize(before + values);
+    std::memcpy(all->y.data() + before, part.data() + sizeof h, values * sizeof(double));
+    all->n += h[0];
+    if (!any_event) continue;
+    const std::uint8_t* events = part.data() + sizeof h + values * sizeof(double);
+    if (h[1] != 0) {
+      all->event.insert(all->event.end(), events, events + h[0]);
+    } else {
+      all->event.insert(all->event.end(), static_cast<size_t>(h[0]), 1);  // observed
+    }
+  }
+  return all;
+}
+
+}  // namespace
+
+void Estimator::Fit(const Dataset& train, const Dataset* val, const ngb_callbacks* callbacks) {
   const Reader r(options);
+  const intp n_workers = r.Int("n_workers"), rank = r.Int("worker_rank");
+  if (n_workers == 0) return FitWith(this, nullptr, train, val, callbacks);
+  if (rank >= n_workers) Invalid("worker_rank has to be below n_workers");
+  if (learner != nullptr)
+    Invalid("a custom base learner cannot be used in a distributed fit: every worker would fit its own");
+  if (!model.iterations.empty()) Invalid("a distributed fit starts a new model");
+  // A model does not remember that it was one worker's.
+  auto forget = [this]() {
+    for (const char* key : {"n_workers", "worker_rank", "tracker_host", "tracker_port"}) options.values.erase(key);
+  };
+  std::unique_ptr<Communicator> comm;
+  try {
+    comm = ConnectToHub(r.Text("tracker_host"), static_cast<int>(r.Int("tracker_port")), static_cast<int>(rank),
+                        static_cast<int>(n_workers));
+    FitWith(this, comm.get(), train, val, callbacks);
+  } catch (...) {
+    if (comm) comm->Fail();
+    forget();
+    throw;
+  }
+  forget();
+}
+
+namespace {
+struct Stopped {};  // the user asked to stop and keep the model
+}  // namespace
+
+void FitWith(Estimator* self, Communicator* comm, const Dataset& train_in, const Dataset* val,
+             const ngb_callbacks* callbacks) {
+  Estimator& e = *self;
+  Options& options = e.options;
+  const Reader r(options);
+  const bool distributed = comm != nullptr;
+  const intp rank = distributed ? comm->rank() : 0;
+  if (distributed) {
+    ShareOptions(comm, &options);
+    e.learning_rate = r.Real("learning_rate");
+    e.rng.Seed(static_cast<std::uint32_t>(r.Int("random_state")));
+    e.sampler = LegacyRandom(static_cast<std::uint32_t>(r.Int("sampling_seed") + rank));
+    if (!e.custom_dist) e.dist = ReadDist(options);
+  }
+  // this worker's own streams: its row subsamples, and its validation split
+  const std::uint32_t worker_seed = static_cast<std::uint32_t>((r.Int("random_state") + 1 + rank) % 4294967296LL);
+  MT19937 row_rng(worker_seed), split_rng(worker_seed ^ 0x9E3779B9u);
   const Dataset* train = &train_in;
   const int threads = DefaultThreads(options);
   if (train->y_dim == 0) Invalid("the training data has no targets");
-  if (n_features != 0 && train->p != n_features) Invalid("the training data has another number of features than the model");
+  if (e.n_features != 0 && train->p != e.n_features) Invalid("the training data has another number of features than the model");
   if (val != nullptr && (val->p != train->p || val->y_dim != train->y_dim))
     Invalid("the validation data does not have the shape of the training data");
   if (val != nullptr && train->weight.empty() != val->weight.empty())
     Invalid("give weights for both the training and the validation data, or for neither");
+
+  // ---- what the workers have to agree on about their data ----
+  const bool watched = callbacks != nullptr && callbacks->on_iteration != nullptr;
+  bool any_watched = watched, any_weight = !train->weight.empty();
+  double top_label = *std::max_element(train->y.begin(), train->y.end());
+  if (distributed) {
+    // maxima of x and of -x: equal on all workers when they agree
+    double facts[] = {static_cast<double>(train->p),
+                      -static_cast<double>(train->p),
+                      static_cast<double>(train->y_dim),
+                      -static_cast<double>(train->y_dim),
+                      val != nullptr ? 1.0 : 0.0,
+                      val != nullptr ? -1.0 : 0.0,
+                      e.custom_dist ? 1.0 : 0.0,
+                      e.custom_dist ? -1.0 : 0.0,
+                      watched ? 1.0 : 0.0,
+                      any_weight ? 1.0 : 0.0,
+                      top_label};
+    comm->MaxF64(facts, sizeof facts / sizeof facts[0]);
+    if (facts[0] != -facts[1]) Invalid("the workers' data have different numbers of features");
+    if (facts[2] != -facts[3]) Invalid("the workers' targets have different numbers of columns");
+    if (facts[4] != -facts[5]) Invalid("give every worker validation data, or none of them");
+    if (facts[6] != -facts[7]) Invalid("give every worker the custom distribution, or none of them");
+    any_watched = facts[8] != 0.0;
+    any_weight = facts[9] != 0.0;
+    top_label = facts[10];
+  }
+  // a worker without weights among workers with weights: every row counts once
+  std::vector<double> ones, val_ones;
+  const double* weight = train->weight.empty() ? nullptr : train->weight.data();
 
   // An automatic validation set: sklearn's train_test_split.
   std::unique_ptr<Dataset> own_train, own_val;
   if (!r.None("early_stopping_rounds") && val == nullptr) {
     const intp n_val = static_cast<intp>(std::ceil(r.Real("validation_fraction") * static_cast<double>(train->n)));
     if (n_val < 1 || n_val >= train->n) Invalid("validation_fraction leaves no rows to train or to validate on");
-    std::vector<std::int64_t> order = rng.ChoiceNoReplace(train->n, train->n);
+    // (a worker draws from its own stream: the shared one has to stay in step)
+    std::vector<std::int64_t> order = (distributed ? split_rng : e.rng).ChoiceNoReplace(train->n, train->n);
     own_val = train->Rows({order.begin(), order.begin() + n_val});
     own_train = train->Rows({order.begin() + n_val, order.end()});
     train = own_train.get();
     val = own_val.get();
+    weight = train->weight.empty() ? nullptr : train->weight.data();
+  }
+  const double* val_weight = val != nullptr && !val->weight.empty() ? val->weight.data() : nullptr;
+  if (any_weight && weight == nullptr) {
+    ones.assign(static_cast<size_t>(train->n), 1.0);
+    weight = ones.data();
+    if (val != nullptr) {
+      val_ones.assign(static_cast<size_t>(val->n), 1.0);
+      val_weight = val_ones.data();
+    }
   }
 
-  y_dim = train->y_dim;
-  if (native() && dist.size == 0) {
-    if (dist.name == "Categorical") {
-      dist.size = static_cast<intp>(*std::max_element(train_in.y.begin(), train_in.y.end())) + 1;
-      if (dist.size > 1000000) Invalid("the targets are not class numbers");
-      dist.size = std::max<intp>(dist.size, 2);
+  e.y_dim = train->y_dim;
+  if (e.native() && e.dist.size == 0) {
+    if (e.dist.name == "Categorical") {
+      if (!(top_label >= 0 && top_label < 1e6)) Invalid("the targets are not class numbers");
+      e.dist.size = static_cast<intp>(top_label) + 1;
+      if (e.dist.size > 1000000) Invalid("the targets are not class numbers");
+      e.dist.size = std::max<intp>(e.dist.size, 2);
     }
-    if (dist.name == "MultivariateNormal") dist.size = y_dim;
+    if (e.dist.name == "MultivariateNormal") e.dist.size = e.y_dim;
   }
-  if (native() && y_dim != (KindOf(dist) == TargetKind::kVector ? dist.size : 1))
-    Invalid("the targets have the wrong number of columns for " + dist.name);
+  if (e.native() && e.y_dim != (KindOf(e.dist) == TargetKind::kVector ? e.dist.size : 1))
+    Invalid("the targets have the wrong number of columns for " + e.dist.name);
 
   // ---- engine ----
   const DeviceSpec device = ParseDevice(r.Text("device"));
@@ -597,8 +778,9 @@ void Estimator::Fit(const Dataset& train_in, const Dataset* val, const ngb_callb
   if (!on_cpu && method == "exact") Invalid("tree_method=exact runs on the CPU only");
   const std::string problem = DeviceProblem(device);
   if (!problem.empty()) Invalid(problem);
-  const bool hist = learner == nullptr && (method == "hist" || (method == "auto" && !on_cpu));
-  if (learner != nullptr && !on_cpu) Invalid("a custom base learner runs on the CPU");
+  if (distributed && method == "exact") Invalid("a distributed fit uses tree_method=hist; exact is for one process");
+  const bool hist = e.learner == nullptr && (distributed || method == "hist" || (method == "auto" && !on_cpu));
+  if (e.learner != nullptr && !on_cpu) Invalid("a custom base learner runs on the CPU");
   const ExactTreeSpec tree = ReadTree(options);
   if (hist) {
     if (tree.general()) Invalid("tree_method=hist does not take the options criterion, splitter, max_features, "
@@ -608,41 +790,69 @@ void Estimator::Fit(const Dataset& train_in, const Dataset* val, const ngb_callb
 
   // ---- distribution ----
   KernelSpec spec;
-  auto manifold = MakeManifold(*this, !hist, threads, &spec);
+  auto manifold = MakeManifold(e, !hist, threads, &spec);
   const intp k = manifold->n_params();
-  KernelTargets train_targets = TargetsFor(*this, *train), val_targets;
+  KernelTargets train_targets = TargetsFor(e, *train), val_targets;
   manifold->SetTargets(0, train_targets.store);
   if (val != nullptr) {
-    val_targets = TargetsFor(*this, *val);
+    val_targets = TargetsFor(e, *val);
     manifold->SetTargets(1, val_targets.store);
   }
   const bool natural = r.Bool("natural_gradient");
-  if (natural && custom_dist && custom.metric == nullptr && custom.sample == nullptr)
+  if (natural && e.custom_dist && e.custom.metric == nullptr && e.custom.sample == nullptr)
     Invalid("the natural gradient of a custom distribution needs `metric` or `sample`");
   RandomSource source;
-  source.load = [this](LegacyRandom* x) { *x = sampler; };
-  source.store = [this](const LegacyRandom& x) { sampler = x; };
+  source.load = [&e](LegacyRandom* x) { *x = e.sampler; };
+  source.store = [&e](const LegacyRandom& x) { e.sampler = x; };
   manifold->SetRandomSource(std::move(source));
 
   // ---- starting point ----
   std::vector<double> start = ParseList("init_params", r.Text("init_params"));
   if (start.empty()) {
-    const Targets t = ViewOf(train_targets.store);
-    if (custom_dist) {
-      start.assign(static_cast<size_t>(k), 0.0);
-      const ngb_targets targets{t.y, t.y_dim, t.event};
-      CheckCallback(custom.fit(custom.user, &targets, train->n, start.data()), "fit");
-    } else {
-      PoolScope pool(threads);
-      start = FitMarginal(spec, t, train->n, threads, dist.init_df).params;
+    // Fitted to all targets. In a group they are gathered on rank 0, in rank
+    // order, which then does what a single process does with the same rows.
+    std::unique_ptr<Dataset> all;
+    KernelTargets all_targets;
+    const KernelTargets* fit_targets = &train_targets;
+    intp fit_rows = train->n;
+    if (distributed) {
+      all = GatherTargets(comm, *train);
+      if (all) {
+        all_targets = TargetsFor(e, *all);
+        fit_targets = &all_targets;
+        fit_rows = all->n;
+      }
     }
+    std::vector<double> message(static_cast<size_t>(k) + 1, 0.0);  // (succeeded, the parameters)
+    std::exception_ptr failure;
+    if (rank == 0) {
+      try {
+        const Targets t = ViewOf(fit_targets->store);
+        if (e.custom_dist) {
+          const ngb_targets targets{t.y, t.y_dim, t.event};
+          CheckCallback(e.custom.fit(e.custom.user, &targets, fit_rows, message.data() + 1), "fit");
+        } else {
+          PoolScope pool(threads);
+          const std::vector<double> fitted = FitMarginal(spec, t, fit_rows, threads, e.dist.init_df).params;
+          if (static_cast<intp>(fitted.size()) != k) throw std::logic_error("the starting fit has the wrong size");
+          std::copy(fitted.begin(), fitted.end(), message.begin() + 1);
+        }
+        message[0] = 1.0;
+      } catch (...) {
+        failure = std::current_exception();
+      }
+    }
+    if (distributed) comm->Broadcast(message.data(), message.size() * sizeof(double));
+    if (failure) std::rethrow_exception(failure);
+    if (message[0] != 1.0) throw Error(NGB_RUNTIME, "the starting fit failed on worker 0");
+    start.assign(message.begin() + 1, message.end());
   }
   if (static_cast<intp>(start.size()) != k)
     Invalid("init_params needs " + std::to_string(k) + " values for this distribution");
   for (double v : start)
     if (!std::isfinite(v)) Invalid("the starting parameters are not finite; the targets do not suit the distribution");
-  model.init_params = start;
-  n_features = train->p;
+  e.model.init_params = start;
+  e.n_features = train->p;
 
   // ---- learners ----
   FeatureMatrix dense_train;
@@ -654,12 +864,12 @@ void Estimator::Fit(const Dataset& train_in, const Dataset* val, const ngb_callb
     train_ref.features = &dense_train;
   }
   std::shared_ptr<HistContext> context;
-  if (hist) context = MakeHistContext(*train_ref.features, static_cast<int>(r.Int("max_bin")), device, threads, nullptr);
+  if (hist) context = MakeHistContext(*train_ref.features, static_cast<int>(r.Int("max_bin")), device, threads, comm);
   std::vector<std::unique_ptr<BaseLearner>> learners;
   TrainJob job;
   for (intp j = 0; j < k; j++) {
-    if (learner != nullptr) {
-      learners.push_back(std::make_unique<UserLearner>(learner, j));
+    if (e.learner != nullptr) {
+      learners.push_back(std::make_unique<UserLearner>(e.learner, j));
     } else if (hist) {
       learners.push_back(std::make_unique<HistTreeLearner>(tree, context));
       job.hist_specs.push_back(tree);
@@ -671,7 +881,7 @@ void Estimator::Fit(const Dataset& train_in, const Dataset* val, const ngb_callb
 
   BoosterConfig c;
   c.n_estimators = r.Int("n_estimators");
-  c.learning_rate = learning_rate;
+  c.learning_rate = e.learning_rate;
   c.minibatch_frac = r.Real("minibatch_frac");
   c.col_sample = r.Real("col_sample");
   c.tol = r.Real("tol");
@@ -679,12 +889,12 @@ void Estimator::Fit(const Dataset& train_in, const Dataset* val, const ngb_callb
   c.use_early_stopping = !r.None("early_stopping_rounds");
   if (c.use_early_stopping) c.early_stopping_rounds = r.Int("early_stopping_rounds");
   c.n_threads = threads;
+  c.comm = comm;
   if (static_cast<intp>(c.minibatch_frac * static_cast<double>(train->n)) < 1) Invalid("minibatch_frac leaves no rows");
 
   // ---- progress ----
   const bool verbose = r.Bool("verbose");
   const intp verbose_eval = r.Int("verbose_eval");
-  const bool watched = callbacks != nullptr && callbacks->on_iteration != nullptr;
   auto log = [callbacks](const char* line) {
     if (callbacks != nullptr && callbacks->log != nullptr) {
       callbacks->log(callbacks->user, line);
@@ -692,23 +902,24 @@ void Estimator::Fit(const Dataset& train_in, const Dataset* val, const ngb_callb
       std::fprintf(stderr, "%s\n", line);
     }
   };
-  c.verbose = verbose || watched;
-  c.verbose_eval = watched ? 1 : verbose_eval;
+  // (a worker that is watched makes all workers report every iteration)
+  c.verbose = verbose || any_watched;
+  c.verbose_eval = any_watched ? 1 : verbose_eval;
   std::vector<double> seen_train, seen_val;
   int answer = 0;
   FitHooks hooks;
-  hooks.on_verbose = [&](intp itr, double loss, double val_loss, double scale, double norm) {
+  hooks.on_verbose = [&](intp itr, double loss, double vloss, double scale, double norm) {
     if (verbose && itr % verbose_eval == 0) {
       char line[200];
       std::snprintf(line, sizeof line, "[iter %lld] loss=%.4f val_loss=%.4f scale=%.4f norm=%.4f",
-                    static_cast<long long>(itr), loss, val_loss, scale, norm);
+                    static_cast<long long>(itr), loss, vloss, scale, norm);
       log(line);
     }
     if (watched) {
       seen_train.push_back(loss);
-      if (val != nullptr) seen_val.push_back(val_loss);
+      if (val != nullptr) seen_val.push_back(vloss);
       answer = callbacks->on_iteration(callbacks->user, itr, loss,
-                                       val != nullptr ? val_loss : std::numeric_limits<double>::quiet_NaN());
+                                       val != nullptr ? vloss : std::numeric_limits<double>::quiet_NaN());
     }
   };
   hooks.on_message = [&](int kind, intp itr, double value) {
@@ -724,49 +935,55 @@ void Estimator::Fit(const Dataset& train_in, const Dataset* val, const ngb_callb
     log(line);
   };
   hooks.on_iteration_end = [&]() {
-    if (answer == 1) throw Stopped();
-    if (answer != 0) throw Error(NGB_CALLBACK, "the callback 'on_iteration' reported an error");
+    // 0: go on, 1: stop and keep the model, 2: abort. Workers stop together.
+    double all = answer == 0 ? 0.0 : (answer == 1 ? 1.0 : 2.0);
+    if (distributed && any_watched) comm->MaxF64(&all, 1);
+    if (all == 1.0) throw Stopped();
+    if (all != 0.0)
+      throw Error(NGB_CALLBACK, answer != 0 && answer != 1 ? "the callback 'on_iteration' reported an error"
+                                                          : "the callback 'on_iteration' reported an error on another worker");
   };
 
-  job.model = &model;
+  job.model = &e.model;
   job.config = c;
   job.manifold = manifold.get();
-  job.kernel = custom_dist ? nullptr : &spec;
+  job.kernel = e.custom_dist ? nullptr : &spec;
   job.targets = &train_targets.store;
   job.hist = context.get();
   job.train = train_ref;
-  job.weight = train->weight.empty() ? nullptr : train->weight.data();
+  job.weight = weight;
   job.val = val != nullptr ? &val_ref : nullptr;
-  job.val_weight = val != nullptr && !val->weight.empty() ? val->weight.data() : nullptr;
-  job.rng = &rng;
+  job.val_weight = val_weight;
+  job.rng = &e.rng;
+  if (distributed) job.row_rng = &row_rng;
   TrainReport report;
-  has_best = false;
-  best_iteration = -1;
+  e.has_best = false;
+  e.best_iteration = -1;
   auto keep_seen = [&]() {
-    train_loss = seen_train;
-    val_loss = seen_val;
-    const intp first = static_cast<intp>(model.iterations.size()) - static_cast<intp>(val_loss.size());
-    for (size_t i = 0; i < val_loss.size(); i++)
-      if (!has_best || val_loss[i] < val_loss[static_cast<size_t>(best_iteration - first)]) {
-        has_best = true;
-        best_iteration = first + static_cast<intp>(i);
+    e.train_loss = seen_train;
+    e.val_loss = seen_val;
+    const intp first = static_cast<intp>(e.model.iterations.size()) - static_cast<intp>(e.val_loss.size());
+    for (size_t i = 0; i < e.val_loss.size(); i++)
+      if (!e.has_best || e.val_loss[i] < e.val_loss[static_cast<size_t>(e.best_iteration - first)]) {
+        e.has_best = true;
+        e.best_iteration = first + static_cast<intp>(i);
       }
   };
   try {
     const FitOutput out = Train(job, hooks, &report);
-    train_loss = out.loss_list;
-    val_loss = out.val_loss_list;
-    has_best = out.has_best;
-    best_iteration = out.has_best ? out.best_val_loss_itr : -1;
-    on_device = report.on_device;
+    e.train_loss = out.loss_list;
+    e.val_loss = out.val_loss_list;
+    e.has_best = out.has_best;
+    e.best_iteration = out.has_best ? out.best_val_loss_itr : -1;
+    e.on_device = report.on_device;
     if (out.status == FitOutput::kNonFiniteGradient)
       throw Error(NGB_DIVERGED, "the fit diverged at iteration " + std::to_string(out.status_itr) +
                                     ": the gradient has non-finite values. Try a lower learning_rate, shallower trees "
                                     "or larger leaves, or early stopping with validation data.");
   } catch (const Stopped&) {
     keep_seen();
-  } catch (const Error& e) {
-    if (e.code == NGB_CALLBACK) keep_seen();
+  } catch (const Error& error) {
+    if (error.code == NGB_CALLBACK) keep_seen();
     throw;
   }
 }

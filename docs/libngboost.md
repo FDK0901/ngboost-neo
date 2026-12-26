@@ -66,6 +66,52 @@ shared library instead. `NGBOOST_LIB_DIR` names a library that is already built.
 Custom code implements the traits `Distribution` and `Learner`; errors and panics
 come back to the caller. `cargo run --release --example quickstart` in `rust/`.
 
+## The command-line program
+
+`cmake --build` also makes `ngboost`, a program over the same library:
+
+```sh
+ngboost train data.csv --target price --model model.ngb distribution=LogNormal n_estimators=300
+ngboost predict new.csv --model model.ngb --what params > params.csv
+```
+
+It reads CSV files (a first line of names is recognised; empty fields are missing
+values) and `.npy` arrays; `ngboost help` lists the rest.
+
+## Distributed training
+
+Several processes, on one machine or on many, each with a share of the rows and
+its own GPU if it has one, build one model. One tracker introduces the workers
+to each other; after that the data moves between the workers.
+
+```sh
+ngboost tracker --workers 4                      # prints port=N and waits
+# then four times, anywhere that reaches the tracker, R = 0, 1, 2, 3:
+ngboost train part-R.csv --model model.ngb n_workers=4 worker_rank=R tracker_host=10.0.0.5 tracker_port=N device=cuda:0
+```
+
+Every worker ends with the same model, so any of them can save it. The same from
+a program: start the tracker (`ngb_tracker_start`, `ngboost::Tracker`, the Rust
+`Tracker`) and let each worker call the ordinary training function with the four
+options `n_workers`, `worker_rank`, `tracker_host` and `tracker_port`. Anything
+that can start processes can run this: `mpirun`, a Kubernetes job, Slurm, ssh.
+
+- Trees are histogram trees. With `minibatch_frac=1` the model is the one a single
+  process builds with `tree_method=hist` from the same rows, bit for bit when the
+  workers score on the CPU (`tests/capi`, `tests/parity/test_libngboost.py`).
+- The options of worker 0 are used by all workers, except `n_threads`, `device`
+  and `verbose`, which are each worker's own. Each worker draws its own row
+  subsamples and its own validation split; columns are drawn once for all.
+- Validation data, weights, censoring, progress callbacks (a callback that asks
+  to stop stops all workers at the same iteration) and custom distributions work
+  as in one process, if every worker is given the same kind of thing. Custom base
+  learners do not.
+- The starting fit is made by worker 0 from all targets, which pass through the
+  workers once. Set `init_params` to skip it.
+- A worker that fails ends the session: the other workers and the tracker return
+  an error instead of waiting. Workers that never show up make the tracker give
+  up after its timeout (ten minutes unless set).
+
 ## Models from Python
 
 ```python
@@ -123,4 +169,5 @@ What to know:
 - On x86-64 with AVX-512 NumPy has its own `exp`, `log`, `log1p` and `power`; the library
   uses the C library's, which differ in the last bit now and then.
 - float32 targets are converted to double before anything is computed.
-- Distributed training is part of the Python package only.
+- The Python package's distributed front end is Dask (docs/distributed.md); both use the same
+  workers underneath.

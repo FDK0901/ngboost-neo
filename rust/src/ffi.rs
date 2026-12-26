@@ -8,7 +8,14 @@ macro_rules! opaque {
         pub struct $name { _private: [u8; 0], _not_send: std::marker::PhantomData<*mut u8> }
     )* };
 }
-opaque!(ngb_rng, ngb_dataset, ngb_options, ngb_model, ngb_dist);
+opaque!(
+    ngb_rng,
+    ngb_dataset,
+    ngb_options,
+    ngb_model,
+    ngb_dist,
+    ngb_tracker
+);
 
 #[repr(C)]
 pub struct ngb_targets {
@@ -200,6 +207,16 @@ extern "C" {
         learner: *const ngb_learner,
         out: *mut *mut ngb_model,
     ) -> c_int;
+
+    pub fn ngb_tracker_start(
+        n_workers: i64,
+        port: c_int,
+        timeout_seconds: c_int,
+        out: *mut *mut ngb_tracker,
+    ) -> c_int;
+    pub fn ngb_tracker_port(t: *const ngb_tracker) -> c_int;
+    pub fn ngb_tracker_wait(t: *mut ngb_tracker) -> c_int;
+    pub fn ngb_tracker_free(t: *mut ngb_tracker);
 
     pub fn ngb_distribution_names() -> *const c_char;
     pub fn ngb_dist_new(options: *const ngb_options, out: *mut *mut ngb_dist) -> c_int;

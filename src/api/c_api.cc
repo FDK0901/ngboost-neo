@@ -9,6 +9,7 @@
 #include "api/estimator.h"
 #include "api/internal.h"
 #include "boost/native_manifold.h"
+#include "collective/communicator.h"
 #include "core/device.h"
 #include "core/parallel.h"
 #include "dist/start.h"
@@ -27,6 +28,9 @@ struct ngb_options {
 };
 struct ngb_model {
   std::unique_ptr<Estimator> e;
+};
+struct ngb_tracker {
+  std::unique_ptr<ngb::Hub> hub;
 };
 struct ngb_dist {
   ngb::api::DistSpec d;
@@ -406,6 +410,28 @@ int ngb_model_from_bytes(const void* bytes, int64_t size, const ngb_distribution
     FromBytes(std::string(static_cast<const char*>(Need(bytes, "bytes")), static_cast<size_t>(size)), dist, learner, out);
   });
 }
+
+/* ---- distributed training ---- */
+
+int ngb_tracker_start(int64_t n_workers, int port, int timeout_seconds, ngb_tracker** out) {
+  return Guard([&] {
+    *Need(out, "out") = nullptr;
+    if (n_workers < 1 || n_workers > 1000000) throw Error(NGB_INVALID, "n_workers has to be at least 1");
+    if (port < 0 || port > 65535) throw Error(NGB_INVALID, "the port is out of range");
+    auto t = std::make_unique<ngb_tracker>();
+    if (timeout_seconds < 0) throw Error(NGB_INVALID, "the timeout is negative");
+    t->hub = std::make_unique<ngb::Hub>(static_cast<int>(n_workers), port, timeout_seconds == 0 ? 600 : timeout_seconds);
+    *out = t.release();
+  });
+}
+int ngb_tracker_port(const ngb_tracker* tracker) { return tracker == nullptr ? 0 : tracker->hub->port(); }
+int ngb_tracker_wait(ngb_tracker* tracker) {
+  return Guard([&] {
+    const std::string problem = Need(tracker, "tracker")->hub->Join();
+    if (!problem.empty()) throw Error(NGB_RUNTIME, "the distributed fit failed: " + problem);
+  });
+}
+void ngb_tracker_free(ngb_tracker* tracker) { delete tracker; }
 
 /* ---- distributions ---- */
 
