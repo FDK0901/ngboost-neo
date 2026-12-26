@@ -90,9 +90,10 @@ if(NOT NGB_SPECIAL_CONTRACT)
     set(NGB_SPECIAL_CONTRACT fast)
     message(WARNING
       "GCC ${CMAKE_CXX_COMPILER_VERSION} cannot contract multiply-adds within expressions only "
-      "(-ffp-contract=on needs GCC 14 or Clang). On arm64 a few special functions will differ "
-      "from SciPy's in the last bit, so tree_method=\"exact\" will not reproduce the Python "
-      "reference bit for bit for the distributions that use them. Everything else is unaffected.")
+      "(-ffp-contract=on needs GCC 14 or Clang). On arm64 some special functions can then differ "
+      "from SciPy's in the last bit (with GCC 13.3: log_ndtr, which no distribution uses). The "
+      "Python package checks the functions its distributions use when it is first used, and "
+      "lets Python score the affected ones in tree_method=\"exact\". libngboost cannot check.")
   else()
     set(NGB_SPECIAL_CONTRACT on)
   endif()

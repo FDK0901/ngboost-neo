@@ -125,6 +125,12 @@ RabitTracker::RabitTracker(Json const& config) : Tracker{config} {
   } << [&] {
     auto addr = MakeSockAddress(xgboost::StringView{host_}, 0);
     listener_ = TCPSocket::Create(addr.IsV4() ? SockDomain::kV4 : SockDomain::kV6);
+    if (this->port_ != 0) {
+      // ngboost-neo: a tracker on a fixed port can follow another one at once
+      // (without this the port stays taken for a while after a session).
+      int yes = 1;
+      (void)setsockopt(listener_.Handle(), SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<char const*>(&yes), sizeof(yes));
+    }
     return listener_.Bind(host_, &this->port_);
   } << [&] {
     CHECK_GT(this->n_workers_, 0);

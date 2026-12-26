@@ -68,6 +68,32 @@ def test_binary(name):
     _check(name, _core.special_apply(name, np.ascontiguousarray(a), np.ascontiguousarray(b)), expect)
 
 
+def test_the_package_checks_what_its_kernels_use(monkeypatch):
+    """The check that runs once per process finds no difference here. If it did,
+    the exact mode would hand the affected distributions to their Python classes,
+    with the reference's results."""
+    import warnings
+
+    import ngboost
+    import ngboost.distns as RD
+    import ngboost_neo
+    import ngboost_neo.distns as ND
+    from ngboost_neo import _native
+
+    assert _native.special_functions_match() is True
+    monkeypatch.setattr(_native, "_SPECIAL_MATCH", False)
+    rng = np.random.RandomState(0)
+    X = rng.randn(200, 4)
+    for name, y in (("Gamma", np.exp(X[:, 0] + rng.randn(200))), ("Normal", X[:, 0] + rng.randn(200)),
+                    ("T", X[:, 0] + rng.randn(200))):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ref = ngboost.NGBRegressor(Dist=getattr(RD, name), n_estimators=5, verbose=False, random_state=1).fit(X, y)
+            neo = ngboost_neo.NGBRegressor(Dist=getattr(ND, name), n_estimators=5, verbose=False, random_state=1).fit(X, y)
+        assert neo._state().report["distribution"] is (name == "Normal")
+        assert neo.pred_param(X).tobytes() == ref.pred_param(X).tobytes()
+
+
 def test_polygamma_one_is_zeta_two():
     """scipy.special.polygamma(1, x) is (-1.0)**2 * gamma(2.0) * zeta(2, x)."""
     rng = np.random.RandomState(0)

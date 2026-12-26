@@ -66,6 +66,75 @@ def _probed_tag(dist):
     return tag if _PROBED[tag] else None
 
 
+_SPECIAL_MATCH = None  # do the kernels' special functions return scipy.special's bits here?
+
+# Kernels that call no special function.
+_NO_SPECIAL = frozenset(
+    (
+        ("Normal", "LogScore"),
+        ("NormalFixedVar", "LogScore"),
+        ("NormalFixedMean", "LogScore"),
+        ("Laplace", "LogScore"),
+        ("Categorical", "LogScore"),
+    )
+)
+
+
+def special_functions_match():
+    """Whether the special functions the kernels call return scipy.special's bits.
+
+    They are SciPy's own code (xsf), compiled with this package. A compiler that
+    contracts multiply-adds differently from the one that built the SciPy wheel
+    can change last bits (GCC before 14 on arm64 does, for some functions). The
+    exact mode then leaves the distributions that use them to their Python classes.
+    """
+    global _SPECIAL_MATCH  # pylint: disable=global-statement
+    if _SPECIAL_MATCH is None:
+        import scipy.special as sc  # pylint: disable=import-outside-toplevel
+
+        rng = np.random.RandomState(20261227)
+        n = 4096
+        edge = [0.0, -0.0, 1.0, 2.0, 0.5, -0.5, np.inf, -np.inf, np.nan, 1e-300, 1e300, 171.0, 172.0]
+        real = np.concatenate([rng.randn(n) * 3, rng.uniform(-40, 40, n), rng.randn(n) * 1e-6, edge])
+        wide = np.concatenate([rng.uniform(-60, 60, n), np.exp(rng.uniform(-30, 30, n)), np.arange(-30.0, 31.0), edge])
+        positive = np.concatenate([np.exp(rng.uniform(-30, 30, n)), rng.uniform(0, 5, n), rng.uniform(1, 200, n), edge])
+        two, half = np.full(positive.size, 2.0), np.full(positive.size, 0.5)
+        cases = [
+            ("ndtr", (real,), sc.ndtr),
+            ("expm1", (real,), sc.expm1),
+            ("gamma", (wide,), sc.gamma),
+            ("gammaln", (wide,), sc.gammaln),
+            ("digamma", (wide,), sc.digamma),
+            ("zeta", (two, positive), sc.zeta),
+            ("poch", (positive, half), sc.poch),
+            ("xlogy", (real, positive), sc.xlogy),
+            ("xlog1py", (real, np.concatenate([positive[:-64], rng.uniform(-0.99, 1, 64)])), sc.xlog1py),
+        ]
+        ok = True
+        with warnings.catch_warnings(), np.errstate(all="ignore"):
+            warnings.simplefilter("ignore")
+            for name, args, reference in cases:
+                args = [np.ascontiguousarray(a, dtype=np.float64) for a in args]
+                got = np.asarray(_core.special_apply(name, args[0], args[1] if len(args) > 1 else None))
+                want = np.asarray(reference(*args), dtype=np.float64)
+                same = (got.view(np.uint64) == want.view(np.uint64)) | (np.isnan(got) & np.isnan(want))
+                if not same.all():
+                    ok = False
+                    break
+        _SPECIAL_MATCH = ok
+        if not ok:
+            warnings.warn(
+                "This build of ngboost_neo computes special functions (such as "
+                f"scipy.special.{name}) with last bits that differ from SciPy's, so with "
+                'tree_method="exact" the distributions that use them are scored by their '
+                "Python classes: correct, but slower. Building with GCC 14 or later, or "
+                "Clang, avoids this.",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+    return _SPECIAL_MATCH
+
+
 def kernel_spec(est, exact=True):
     """Describe the native kernel for est.Dist / est.Score, or return None.
 
@@ -96,6 +165,8 @@ def kernel_spec(est, exact=True):
     else:
         return None
     name, size, param_attr = tag
+    if exact and (name, score) not in _NO_SPECIAL and not special_functions_match():
+        return None
     param = 0.0 if param_attr is None else float(getattr(dist, param_attr))
     censored = "censored_scores" in dist.__dict__
     if not _core.has_kernel(name, score, censored, int(size), param):
@@ -132,6 +203,8 @@ def marginal_fit(est, Y, threads):
     if not _registry.manifold_is_standard(est) or getattr(est, "_dist_class", None) is not est.Dist:
         return None
     ensure_numpy_backends()
+    if not special_functions_match():
+        return None
     if tag[0] == "Weibull" and np.ptp(Y) <= 1e-12 * abs(np.mean(Y)):
         return None  # SciPy warns about nearly identical data
     param = 0.0 if tag[2] is None else float(getattr(est.Dist, tag[2]))
