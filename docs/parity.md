@@ -6,6 +6,8 @@ the numerical libraries underneath. `tree_method="exact"` matches each of them.
 
 | Ingredient | What the reference uses | How ngboost-neo matches it |
 |---|---|---|
+| Normal, gamma, beta, binomial, Poisson and negative binomial samples (sampled metrics) | NumPy's legacy generators on the global `RandomState` | `src/rng/legacy.*`, a port compiled with the contraction setting of the NumPy wheel. The state is fetched before each gradient and put back after it. |
+| Starting fit | `Dist.fit`: SciPy's fits, some of them with Nelder-Mead, Brent's method or bisection | `src/dist/start.cc`, the same steps. Used for T, TFixedDf, TFixedDfFixedVar, Weibull and LogitNormal, where it saves time (a Student t fit of 200,000 rows takes 16 ms instead of 330 on the M5); the classes do the others. Where SciPy uses MINPACK, L-BFGS-B or LAPACK (Beta, Poisson, NegativeBinomial, MultivariateNormal) the native fit finds the same optimum but not the same bits, so only libngboost uses it. |
 | Row / column subsamples, tree seeds | NumPy's legacy `RandomState` | `src/rng/mt19937.*`: MT19937, masked rejection for bounded integers, the legacy shuffle. The estimator's `RandomState` is handed to the core and written back, so `partial_fit` continues the same stream. |
 | Trees | `sklearn.tree.DecisionTreeRegressor` | `src/tree/exact/`: a port of scikit-learn 1.10.0's builder, splitter, partitioner, criterion and its (unstable) introsort, with the same xorshift feature order. Features are visited in scikit-learn's random order and the first of two equal splits wins, as there. |
 | Fused multiply-adds | Whatever the wheel's compiler emitted | Our code is compiled with `-ffp-contract=off`; `ngb::madd` fuses at exactly the places the macOS arm64 scikit-learn wheel does (found by disassembly) and nowhere on Linux, whose scikit-learn wheels (x86-64 and aarch64) do not fuse. SciPy's special functions are a separate case: its arm64 builds fuse on both systems, so the vendored copy is compiled to match. |
@@ -38,13 +40,12 @@ presorted orders, 1 and 8 threads) against scikit-learn.
 
 - The same versions of NumPy, SciPy and scikit-learn in both runs, and the same
   machine: the reference itself is not reproducible across CPU architectures.
-- A base learner the native tree covers: `DecisionTreeRegressor` with
-  `criterion="squared_error"`, `splitter="best"` and default `max_features`,
-  `max_leaf_nodes`, `ccp_alpha`, `monotonic_cst` (free: `max_depth`,
-  `min_samples_split`, `min_samples_leaf`, `min_weight_fraction_leaf`,
-  `min_impurity_decrease`, `random_state`). Anything else is fitted by
-  scikit-learn itself through the callback path, which is exact by
-  construction.
+- A base learner the native tree covers: `DecisionTreeRegressor` with any options but
+  `categorical_features`, on dense or sparse features. Anything else is fitted
+  by scikit-learn itself through the callback path, which is exact by
+  construction. (The options beyond depth, leaf sizes and minimum decrease, and sparse
+  features, go through `src/tree/exact/general_builder.cc`, a step-by-step port
+  that uses one thread per tree.)
 - An unmodified built-in distribution. A subclass, a patched method or a custom
   score sends the fit down the callback path (still exact, slower).
 
@@ -52,14 +53,17 @@ presorted orders, 1 and 8 threads) against scikit-learn.
 
 ## Distributions built by the SymPy factory
 
-Beta and BetaBernoulli are defined in the reference by symbolic expressions that
+Beta, BetaBernoulli, BetaBinomial, BetaBinomialEstN, NegativeBinomial and
+LogitNormal are defined in the reference by symbolic expressions that
 SymPy turns into NumPy code, so the order of operations is SymPy's choice. Their
-native kernels (the last two in `src/dist/rows.h`) are transcriptions of the
+native kernels (in `src/dist/rows.h` and `src/dist/monte_carlo.cc`) are transcriptions of the
 code SymPy 1.14.0 generates. When the package is imported, each kernel is compared with
 its Python class on 512 probe points; the kernel is used only if score, gradient
 and metric agree bit for bit, and otherwise the Python class keeps doing the
-work. A different SymPy version can therefore make these two slower, never
-different.
+work. For the four with a sampled metric the state the generator is left in is compared
+as well, and the user's own state is restored. A different SymPy version can
+therefore make these slower, never different. With float32 targets these classes
+call NumPy's float32 `log`, so in the exact mode the Python class does the work.
 
 MultivariateNormal's reference code multiplies and inverts stacks of matrices
 with `np.matmul` and `np.linalg.inv`. Its exact kernel (`src/dist/mvn_exact.cc`)

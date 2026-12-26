@@ -13,8 +13,9 @@ NGBoost — https://github.com/stanfordmlgroup/ngboost — Apache License 2.0
 
 scikit-learn 1.10.0 — https://scikit-learn.org — BSD 3-Clause
   Copyright (c) 2007-2026 The scikit-learn developers.
-  src/tree/exact/ is a C++ port of the depth-first tree builder, best splitter,
-  dense partitioner, squared-error criterion and sort routines
+  src/tree/exact/ is a C++ port of the tree builders, the best and random
+  splitters, the dense and sparse partitioners, the regression criteria, the
+  pruning and the sort routines
   (sklearn/tree/_tree.pyx, _splitter.pyx, _partitioner.pyx, _criterion.pyx,
   sklearn/utils/_sorting.pyx) and of the xorshift generator
   (sklearn/utils/_random.pxd). src/tree/tree_model.h mirrors its Node layout.
@@ -24,7 +25,8 @@ NumPy 2.5.5 — https://numpy.org — BSD 3-Clause
   src/rng/mt19937.{h,cc} is a port of the MT19937 generator and of the legacy
   RandomState routines (numpy/random/src/mt19937, distributions.c, mtrand.pyx);
   the Mersenne Twister itself is Copyright (c) 1997-2002 Makoto Matsumoto and
-  Takuji Nishimura. src/numerics/reduce.h is a port of the pairwise summation
+  Takuji Nishimura. src/rng/legacy.{h,cc} is a port of
+  legacy-distributions.c and distributions.c. src/numerics/reduce.h is a port of the pairwise summation
   in numpy/_core/src/umath/loops_utils.h.src. src/numerics/lapack.cc follows
   the call sequences of numpy/linalg/umath_linalg.cpp and
   numpy/_core/src/umath/matmul.c.src.
@@ -35,7 +37,9 @@ SciPy 1.18.1 and xsf — https://scipy.org — BSD 3-Clause
   third_party/xsf/ is an unmodified copy of the xsf special-function library
   (with its own LICENSE and LICENSES_bundled.txt). src/dist/scipy_compat.h
   restates parts of scipy/stats/_distn_infrastructure.py and
-  _continuous_distns.py.
+  _continuous_distns.py, and so does src/dist/start.cc, which also ports the
+  Nelder-Mead search of scipy/optimize/_optimize.py. src/numerics/roots.cc is a
+  port of scipy/optimize/Zeros/brentq.c and bisect.c by Charles Harris.
 
 XGBoost — https://github.com/dmlc/xgboost — Apache License 2.0
   Copyright (c) 2014-2026, XGBoost Contributors.

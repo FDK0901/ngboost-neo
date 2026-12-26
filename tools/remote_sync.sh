@@ -5,6 +5,6 @@ set -e
 HOST="${1:?usage: tools/remote_sync.sh [user@]host}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 rsync -a --delete \
-  --exclude 'build*' --exclude '.venv' --exclude '.git' --exclude '__pycache__' \
+  --exclude 'build*/' --exclude '.venv' --exclude '.git' --exclude '__pycache__' \
   --exclude '*.so' --exclude '.pytest_cache' --exclude '.hypothesis' --exclude 'target' --exclude '.tools' \
   "$ROOT/" "$HOST:ngboost-neo/"

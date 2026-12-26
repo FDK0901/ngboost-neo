@@ -279,11 +279,13 @@ def test_what_stays_on_the_host(device):
 def test_sampled_metrics_use_the_device_for_trees(device, dist, kind):
     """Their gradients are sampled on the host; the trees are grown on the device."""
     _require(device)
-    X, y = _data(kind)
+    X, y = _data(kind)[:2]
     out = []
     for d in (device, "cpu"):
         np.random.seed(3)
         out.append(ngboost_neo.NGBRegressor(Dist=getattr(ND, dist), n_estimators=8, verbose=False, random_state=0, device=d,
                                             tree_method="hist").fit(X, y))
     assert out[0]._state().report["distribution"] and not out[0]._state().report["on_device"]
-    assert_same_model(out[0], out[1], X)
+    # scored by the same code and grown from the same integers: equal, not close
+    assert out[0].scalings == out[1].scalings
+    assert out[0].pred_param(X).tobytes() == out[1].pred_param(X).tobytes()

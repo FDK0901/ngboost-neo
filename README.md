@@ -29,43 +29,44 @@ machine does not have falls back to the CPU with a warning.
 
 ## What "bit for bit" covers
 
-Verified by `tests/parity` (621 tests) against the reference at commit `bfd2e22`
+Verified by `tests/parity` (over 1000 tests) against the reference at commit `bfd2e22`
 with NumPy 2.5.5, SciPy 1.18.1 and scikit-learn 1.10.0, on macOS arm64, on
 Linux x86-64 (two AVX2 machines, and AVX-512 under Intel's SDE emulator) and
 on Linux aarch64 (in a container):
 
-- every built-in distribution with a closed-form metric, for `LogScore` and,
+- every built-in distribution, for `LogScore` and,
   where the reference has it, `CRPScore`: Normal, NormalFixedVar,
   NormalFixedMean, LogNormal, Exponential (both with censoring), Laplace, T,
   TFixedDf, TFixedDfFixedVar, Cauchy, CauchyFixedVar, HalfNormal, Gamma,
   Weibull, Poisson, Bernoulli / k_categorical, MultivariateNormal, Beta,
-  BetaBernoulli;
+  BetaBernoulli, BetaBinomial, BetaBinomialEstN, LogitNormal, NegativeBinomial;
 - regression, classification and survival; `minibatch_frac`, `col_sample`,
   sample weights, validation sets, early stopping, the automatic validation
-  split, `partial_fit`, missing values, tree hyper-parameters, any `n_jobs`.
+  split, `partial_fit`, missing values, sparse features, float32 targets, every option of
+  `DecisionTreeRegressor` (categorical features through scikit-learn itself), any
+  `n_jobs`.
 
-Not covered: BetaBinomial, BetaBinomialEstN, LogitNormal and NegativeBinomial
-estimate their metric by Monte Carlo from NumPy's *global* random state in the
-reference. The port makes the same draws in the same order, so with that state
-seeded alike the fits are identical too (tested), but an unseeded fit is not
-reproducible in either implementation.
+BetaBinomial, BetaBinomialEstN, LogitNormal and NegativeBinomial estimate their
+metric by Monte Carlo from NumPy's *global* random state. The port makes the
+same draws in the same order and leaves the state where the reference leaves
+it, so call `np.random.seed` for a reproducible fit, as there.
 
 See [docs/parity.md](docs/parity.md) for how this is achieved and what it
 depends on.
 
 ## What runs where
 
-- The boosting loop, the tree builders and the scores of the distributions
-  listed above run in C++ (MultivariateNormal up to 64 dimensions in the exact
+- The boosting loop, the tree builders and the scores and starting fits of the
+  distributions listed above run in C++ (MultivariateNormal up to 64 dimensions in the exact
   mode and 16 in `hist` mode; its Python class serves more).
 - Anything user-supplied — another scikit-learn regressor as `Base`, a custom
   or SymPy-built distribution, a custom score, a loss monitor — is called back
-  from the same loop with the reference's semantics. So are the four
-  distributions with a Monte Carlo metric.
+  from the same loop with the reference's semantics.
 - On a GPU a fit stays on the GPU: the parameters of every row, the scores, the
   gradients (with the per-row solve or closed form of the natural gradient), the histograms,
   the line search and the update. The host picks the splits from the histograms
   and adds up per-chunk sums. This holds for every distribution listed above
+  except the four with a sampled metric, whose gradients the CPU computes
   (up to 100 classes, and MultivariateNormal up to 16 dimensions),
   for both scores, for censored survival data, with row and column subsampling,
   and for distributed workers. The formulas are one source file
@@ -82,6 +83,20 @@ depends on.
 `feature_importances_` work as with the reference. `import ngboost` can be made
 to resolve to this package with the optional `ngboost-neo-compat` package
 (`python/ngboost_compat`).
+
+## C, C++ and Rust
+
+The core is also a library that needs no Python, **libngboost**, with a C
+interface, a C++ header and a Rust crate: training, prediction, distribution
+functions, custom distributions and base learners, CPU and GPU. A model trained in
+Python can be exported to it.
+
+```sh
+cmake -S . -B build-lib -DNGB_BUILD_PYTHON=OFF -DNGB_BUILD_LIB=ON && cmake --build build-lib
+cd rust && cargo run --release --example quickstart
+```
+
+See [docs/libngboost.md](docs/libngboost.md).
 
 ## Distributed training
 
@@ -125,6 +140,7 @@ against:
 cd tools/refenv && uv sync && cd ../..
 PATH=$PWD/tools/refenv/.venv/bin:$PATH cmake -S . -B build -G Ninja && cmake --build build
 PYTHONPATH=python tools/refenv/.venv/bin/python -m pytest tests/parity        # bit-for-bit
+cmake -S . -B build-lib -G Ninja -DNGB_BUILD_PYTHON=OFF -DNGB_BUILD_TESTS=ON && cmake --build build-lib && ctest --test-dir build-lib   # libngboost; tests/parity compares it with the reference once built
 PYTHONPATH=python tools/refenv/.venv/bin/python -m pytest tests/hist          # hist, distributed, Dask
 PYTHONPATH=python tools/refenv/.venv/bin/python -m pytest tests/hist --device mlx   # or cuda, rocm
 (cd tests/python && PYTHONPATH=../../python ../../tools/refenv/.venv/bin/python -m pytest . -o addopts="")
@@ -143,7 +159,10 @@ scikit-learn < 1.3) fail in the reference itself and fail here in the same way.
   (Skylake-X), not on hardware. Windows has not been built or tested (no such
   machine was available).
 - `tree_method="hist"` needs `max_depth` between 1 and 12 and uses at most 255
-  bins per feature.
+  bins per feature. Sparse features are made dense for it. The tree options
+  `criterion`, `splitter`, `max_features`, `max_leaf_nodes`, `ccp_alpha` and
+  `monotonic_cst` belong to the exact mode; with `"hist"` such trees are fitted
+  by scikit-learn.
 - Distributed fits run natively only: built-in distributions with a native
   score, tree base learners, no Python callbacks. The targets are brought to
   the client once to fit the starting parameters.
