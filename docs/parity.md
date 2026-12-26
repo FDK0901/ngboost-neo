@@ -160,8 +160,8 @@ sampled column is the exact mode over several seeds, mean and deviation):
   step along the trees lowers the loss any more, because a few rows whose size
   is barely identified have natural gradients in the thousands and dominate
   the leaves they are in. The step scale falls to 4e-6 and the fit stays where
-  it is, with the reference's line search as with this one. The exact mode
-  keeps the reference's forms, bit for bit, and so its divergence.
+  it is. This is left as it is: see "Known gaps". The exact mode keeps the
+  reference's forms, bit for bit, and so its divergence.
 
 ## The tree options in histogram mode
 
@@ -194,6 +194,30 @@ categories cannot be read off these histograms.
   single precision, while the callback path here converts them to float64
   first. Such fits agree to float32 rounding, not bit for bit.
 - Windows: not built or tested.
+- The line search stalls on some fits. Found, and not fixed, on purpose.
+  - What happens: seen with NegativeBinomial (2,000 rows, learning rate 0.05,
+    `tests/parity/test_monte_carlo.py`'s problem, histogram mode). From about
+    iteration 60 the step scale in `scalings` is near 4e-6, the training loss
+    stays where it is (it rises by parts in 1e8 per iteration), and 300
+    iterations give the model 100 give. No error is raised; the model is valid.
+  - Why: the line search has one step scale for all rows. It doubles the scale
+    while the loss falls, then halves it until the loss is below the starting
+    loss or the mean step is shorter than `tol`, and in that second case it
+    takes a step that did not lower the loss. Rows whose size is barely
+    identified have a metric entry near the 1e-8 added to the diagonal, so
+    natural gradients in the thousands; they dominate the leaves they fall in,
+    and no scale above `tol` lowers the loss for the rest.
+  - Why it stays: the loop is a line-for-line port of the reference's
+    `line_search`, in both tree methods and in libngboost. Another rule would
+    give other models than the reference for every distribution, which is what
+    this port promises not to do.
+  - Upstream: checked against ngboost v0.7.1 (2026-12-23, 13 commits after
+    `bfd2e22`, the commit this port follows). `line_search`, `scores.py`,
+    `manifold.py` and `distns/negative_binomial.py` are unchanged there, and
+    the release notes of 0.6.2, 0.7.0 and 0.7.1 do not mention it. It will be
+    fixed here when upstream fixes it, and not before.
+  - Until then: a validation set with `early_stopping_rounds`, or fewer
+    iterations.
 
 Verified platforms: macOS arm64 (Apple M5); Linux x86-64 with AVX2 (two machines)
 and with AVX-512 (a Sapphire Rapids cloud machine, and Skylake-X under the

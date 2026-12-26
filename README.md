@@ -173,5 +173,15 @@ scikit-learn < 1.3) fail in the reference itself and fail here in the same way.
   score, tree base learners, no Python callbacks. The targets are brought to
   the client once to fit the starting parameters.
 - `device="mlx"` supports up to 2**32 feature values (rows × columns).
+- Known, and left as it is on purpose: the line search can stall. Seen with
+  NegativeBinomial: rows whose size parameter is barely identified get natural
+  gradients in the thousands and dominate the tree leaves they fall in. After
+  some iterations (about 60 on the test problem) no step along the trees lowers
+  the loss, the step scale (`scalings`) falls to about 4e-6 and the model stops
+  improving. No error is raised and the model is valid. The line search is the
+  reference's, kept line for line for parity, in both tree methods; upstream
+  ngboost has the same one up to v0.7.1 (2026-12-23). It was found here and not
+  fixed, and it will not be fixed until upstream fixes it. Until then use early
+  stopping or fewer iterations. See [docs/parity.md](docs/parity.md), "Known gaps".
 
 Licence: Apache-2.0. See [NOTICE](NOTICE) for the works this builds on.
