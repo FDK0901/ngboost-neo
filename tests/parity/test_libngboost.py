@@ -33,7 +33,10 @@ L.ngb_dist_n_params.restype = I64
 # of two equally good splits is taken, so there the models are not comparable.
 from ngboost_neo import _native  # noqa: E402
 
-SAME_MATH = all(v == "libm" for v in _native.ensure_numpy_backends()["math"].values())
+# The library computes exp, log, log1p and power with the C library. NumPy does too
+# ("libm"; on x86-64 it also turns the sign of a NaN result, "libm+nan", which no fit
+# here produces), except with AVX-512, where it has its own vector code ("numpy").
+SAME_MATH = all(v in ("libm", "libm+nan") for v in _native.ensure_numpy_backends()["math"].values())
 same_math = pytest.mark.skipif(not SAME_MATH, reason="NumPy uses its own AVX-512 exp and log here; the library uses the C library's")
 LINUX_BLAS = os.name == "posix" and os.uname().sysname == "Linux"
 if LINUX_BLAS:

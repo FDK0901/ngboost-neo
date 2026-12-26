@@ -180,7 +180,10 @@ What to know:
   affected: it calls NumPy's own loops there.
 - On Linux aarch64 build with GCC 14 or later, or Clang: older GCC cannot compile
   SciPy's special functions the way SciPy's wheels are compiled.
-- float32 targets are converted to double before anything is computed.
+- float32 targets are converted to double before anything is computed. NumPy keeps
+  some steps in float32 (the logarithm of the targets in Gamma's gradient, the square
+  in HalfNormal's), so with float32 targets these two differ from the reference in
+  the last digits; the Python package hands such targets to the Python classes.
 - `max_iter` in the prediction functions has the reference's meaning: 0 gives the
   starting distribution, a negative number (the default in C++ and `None` in
   Rust) all iterations.
