@@ -23,6 +23,15 @@ struct HistTreeParams {
   intp min_samples_leaf = 1;
   double min_weight_leaf = 0.0;
   double min_impurity_decrease = 0.0;
+  // DecisionTreeRegressor's further options, with their meaning carried over to
+  // bins. They are decided on the host from the histograms, so they work the same
+  // on every device.
+  bool random_splitter = false;            // one random cut per feature and node
+  intp max_features = 0;                   // 0: all; else the number of features (with more than one value in the node) tried per node
+  intp max_leaf_nodes = -1;                // -1: no limit; else the leaves of best-first growth
+  double ccp_alpha = 0.0;                  // minimal cost-complexity pruning
+  const std::int8_t* monotonic = nullptr;  // null, or -1, 0, 1 per feature of the batch
+  std::uint64_t seed = 0;                  // for max_features and the random splitter
 };
 
 // binned: the training matrix. rows: null for all rows, else the n_rows row
@@ -41,7 +50,12 @@ Tree BuildHistTree(const BinnedMatrix& binned, HistDevice* device, const intp* r
 // The same for a session whose targets live on the device (see DeviceTrainer):
 // the batch is the device's current one (n_rows rows), and nothing per-row
 // passes through the host.
+// session_tree, if given: left empty unless max_leaf_nodes or ccp_alpha removed
+// nodes; then it is the tree as the session numbers its nodes (the nodes that were
+// removed are leaves with the value of the leaf that replaced them), which is what
+// the device needs to place the leaf values on its rows.
 Tree BuildHistTreeOnDevice(const BinnedMatrix& binned, HistSession* session, intp n_rows, const intp* cols,
-                           intp n_cols, const HistTreeParams& params, int n_threads, Communicator* comm = nullptr);
+                           intp n_cols, const HistTreeParams& params, int n_threads, Communicator* comm = nullptr,
+                           Tree* session_tree = nullptr);
 
 }  // namespace ngb

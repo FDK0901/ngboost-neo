@@ -4,9 +4,11 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <queue>
 
 #include "collective/communicator.h"
 #include "core/parallel.h"
+#include "tree/exact/general_builder.h"
 
 namespace ngb {
 namespace {
@@ -50,6 +52,24 @@ struct LevelNode {
   int bin = 0;
   bool missing_left = false;
   double threshold = 0.0;
+  double lower = -kInf, upper = kInf;  // bounds on the values below, from monotonic constraints
+  bool wanted = false;                 // has a split that passes every rule
+  double gain = 0.0;                   // its impurity improvement
+};
+
+// The choices that have to come out alike on every worker and device (which
+// features a node tries, where a random cut falls): a stream per tree and node.
+struct NodeRng {
+  std::uint64_t s;
+  NodeRng(std::uint64_t seed, std::uint64_t node)
+      : s(seed * 0x9E3779B97F4A7C15ULL + node * 0xBF58476D1CE4E5B9ULL + 0x94D049BB133111EBULL) {}
+  std::uint64_t Next() {  // splitmix64
+    std::uint64_t z = (s += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+  }
+  double Uniform() { return static_cast<double>(Next() >> 11) * (1.0 / 9007199254740992.0); }
 };
 
 // Plain 64-bit fields only, so that it can be sent between workers as bytes.
@@ -95,7 +115,7 @@ class HistBuilder {
         weighted_(session->device_weighted()),
         external_(session) {}
 
-  Tree Build(const intp* rows, std::vector<std::int32_t>* leaf_of);
+  Tree Build(const intp* rows, std::vector<std::int32_t>* leaf_of, Tree* session_tree = nullptr);
 
  private:
   double Wd(intp i) const { return w_ == nullptr ? 1.0 : w_[i]; }
@@ -119,7 +139,7 @@ class HistBuilder {
     return Impurity(s) > kEpsilon;
   }
 
-  intp AddNode(Tree* tree, const NodeStats& s) const {
+  intp AddNode(Tree* tree, const NodeStats& s, double lower = -kInf, double upper = kInf) const {
     TreeNode node;
     std::memset(&node, 0, sizeof(node));
     node.left_child = kTreeLeaf;
@@ -132,7 +152,9 @@ class HistBuilder {
     node.n_node_samples = static_cast<intp>(s.cnt);
     node.weighted_n_node_samples = wt;
     tree->nodes.push_back(node);
-    tree->value.push_back(wt > 0.0 ? G(s) / wt : 0.0);
+    double value = wt > 0.0 ? G(s) / wt : 0.0;
+    if (params_.monotonic != nullptr) value = value < lower ? lower : (value > upper ? upper : value);
+    tree->value.push_back(value);
     tree->hist_bin.push_back(-1);
     return tree->node_count() - 1;
   }
@@ -143,8 +165,22 @@ class HistBuilder {
     const std::int64_t C = node.s.cnt;
     const std::int64_t msl = params_.min_samples_leaf;
     const double mwl = params_.min_weight_leaf;
+    // max_features: the features in a random order, until that many have been tried
+    const bool limited = params_.max_features > 0 && params_.max_features < n_cols_;
+    NodeRng rng(params_.seed, static_cast<std::uint64_t>(node.tree_id));
+    std::vector<intp> order;
+    if (limited) {
+      order.resize(static_cast<size_t>(n_cols_));
+      for (intp q = 0; q < n_cols_; q++) order[static_cast<size_t>(q)] = q;
+      for (intp q = n_cols_ - 1; q > 0; q--)
+        std::swap(order[static_cast<size_t>(q)], order[static_cast<size_t>(rng.Next() % static_cast<std::uint64_t>(q + 1))]);
+    }
+    intp tried = 0;
     Candidate best;
-    for (intp j = 0; j < n_cols_; j++) {
+    for (intp at = 0; at < n_cols_; at++) {
+      if (limited && tried >= params_.max_features) break;
+      const intp j = limited ? order[static_cast<size_t>(at)] : at;
+      const int cst = params_.monotonic == nullptr ? 0 : params_.monotonic[j];
       const intp f = cols_[j];
       const int nv = binned_.n_value_bins(f);
       const size_t o = base + static_cast<size_t>(j) * kBinSlots;
@@ -165,6 +201,12 @@ class HistBuilder {
         const double gr = Gt - gl, wr = Wtot - wl;
         if (wl < mwl || wr < mwl) return;
         if (!(wl > 0.0) || !(wr > 0.0)) return;
+        if (cst != 0) {
+          // the two means in the order asked for, and inside the bounds of the node
+          const double vl = gl / wl, vr = gr / wr;
+          if (!(vl >= node.lower && vr >= node.lower && vl <= node.upper && vr <= node.upper && (vl - vr) * cst <= 0))
+            return;
+        }
         const double proxy = gl * gl / wl + gr * gr / wr;
         // A split has to beat the best one by more than rounding: features that
         // separate the same rows (often as mirror images) tie exactly, and which
@@ -181,6 +223,43 @@ class HistBuilder {
           best.cl = cl;
         }
       };
+      if (limited || params_.random_splitter) {
+        // the value bins that hold rows of this node
+        int lo = -1, hi = -1;
+        for (int b = 0; b < nv; b++) {
+          if (hc[b] == 0) continue;
+          if (lo < 0) lo = b;
+          hi = b;
+        }
+        if (lo < 0 || (lo == hi && !has_missing)) continue;  // one value here: nothing to try
+        tried++;
+        if (params_.random_splitter) {
+          // one cut, drawn evenly between the smallest and the largest cut that
+          // separates values of the node; missing values to a random side
+          const bool missing_left = has_missing && (rng.Next() & 1) != 0;
+          int cut = hi;  // every value on the left
+          if (lo < hi) {
+            const double a = static_cast<double>(cuts[lo]), z = static_cast<double>(cuts[hi - 1]);
+            const double u = a + (z - a) * rng.Uniform();
+            cut = lo;
+            while (cut < hi - 1 && static_cast<double>(cuts[cut]) < u) cut++;
+          } else if (missing_left) {
+            continue;
+          }
+          for (int b = 0; b <= cut; b++) {
+            qg += hg[b];
+            c += hc[b];
+            if (weighted) qw += hw[b];
+          }
+          const double threshold = cut == nv - 1 ? kInf : static_cast<double>(cuts[cut]);
+          if (missing_left) {
+            consider(qg + hg[kMissingBin], weighted ? qw + hw[kMissingBin] : 0, c + mc, cut, true, threshold);
+          } else {
+            consider(qg, qw, c, cut, false, threshold);
+          }
+          continue;
+        }
+      }
       for (int b = 0; b < nv; b++) {
         qg += hg[b];
         c += hc[b];
@@ -212,9 +291,12 @@ class HistBuilder {
   bool weighted_;
   HistSession* external_ = nullptr;
   double inv_scale_g_ = 1.0, inv_scale_w_ = 1.0, inv_scale_2_ = 1.0;
+  std::vector<double> gain_;  // per node of the tree: the gain of its split, -inf if it has none
+
+  std::vector<std::uint8_t> BestFirst(const Tree& tree) const;
 };
 
-Tree HistBuilder::Build(const intp* rows, std::vector<std::int32_t>* leaf_of) {
+Tree HistBuilder::Build(const intp* rows, std::vector<std::int32_t>* leaf_of, Tree* session_tree) {
   Tree tree;
   tree.n_features = n_cols_;
   const bool weighted = weighted_;
@@ -418,8 +500,23 @@ Tree HistBuilder::Build(const intp* rows, std::vector<std::int32_t>* leaf_of) {
       const Candidate& c = best[static_cast<size_t>(a)];
       if (!nd.active || c.col < 0) continue;
       const double gt = G(nd.s), wt = Wt(nd.s);
-      const double improvement = (c.proxy - gt * gt / wt) / root_w;
-      if (improvement + kEpsilon < params_.min_impurity_decrease) continue;
+      nd.gain = (c.proxy - gt * gt / wt) / root_w;
+      nd.wanted = !(nd.gain + kEpsilon < params_.min_impurity_decrease);
+      if (nd.wanted) {
+        gain_.resize(static_cast<size_t>(tree.node_count()), -kInf);
+        gain_[static_cast<size_t>(nd.tree_id)] = nd.gain;
+      }
+    }
+    // max_leaf_nodes: only the nodes that best-first growth could still reach are
+    // split (what it would do is settled at the end, when all gains are known)
+    std::vector<std::uint8_t> reachable;
+    if (params_.max_leaf_nodes >= 0) reachable = BestFirst(tree);
+    for (intp a = 0; a < n_level; a++) {
+      LevelNode& nd = level[static_cast<size_t>(a)];
+      const Candidate& c = best[static_cast<size_t>(a)];
+      if (!nd.wanted) continue;
+      if (params_.max_leaf_nodes >= 0 && !reachable[static_cast<size_t>(nd.tree_id)]) continue;
+      const double gt = G(nd.s), wt = Wt(nd.s);
       nd.split = true;
       nd.col = static_cast<intp>(c.col);
       nd.bin = static_cast<int>(c.bin);
@@ -432,6 +529,22 @@ Tree HistBuilder::Build(const intp* rows, std::vector<std::int32_t>* leaf_of) {
       r.s.qg = nd.s.qg - c.qgl;
       r.s.qw = nd.s.qw - c.qwl;
       r.s.cnt = nd.s.cnt - c.cl;
+      l.lower = r.lower = nd.lower;
+      l.upper = r.upper = nd.upper;
+      const int cst = params_.monotonic == nullptr ? 0 : params_.monotonic[c.col];
+      if (cst != 0) {
+        // the children's values stay on their side of the middle of the two means
+        const double gl = static_cast<double>(c.qgl) * inv_scale_g_;
+        const double wl = weighted ? static_cast<double>(c.qwl) * inv_scale_w_ : static_cast<double>(c.cl);
+        const double middle = gl / (2 * wl) + (gt - gl) / (2 * (wt - wl));
+        if (cst > 0) {
+          l.upper = middle;
+          r.lower = middle;
+        } else {
+          l.lower = middle;
+          r.upper = middle;
+        }
+      }
       left_child_of[static_cast<size_t>(a)] = static_cast<intp>(next.size());
       next.push_back(l);
       next.push_back(r);
@@ -503,8 +616,10 @@ Tree HistBuilder::Build(const intp* rows, std::vector<std::int32_t>* leaf_of) {
     }
 
     // Add the children to the tree (in the order of `next`) and link them.
-    for (intp cidx = 0; cidx < n_next; cidx++)
-      next[static_cast<size_t>(cidx)].tree_id = AddNode(&tree, next[static_cast<size_t>(cidx)].s);
+    for (intp cidx = 0; cidx < n_next; cidx++) {
+      LevelNode& child = next[static_cast<size_t>(cidx)];
+      child.tree_id = AddNode(&tree, child.s, child.lower, child.upper);
+    }
     for (intp a = 0; a < n_level; a++) {
       const LevelNode& nd = level[static_cast<size_t>(a)];
       if (!nd.split) continue;
@@ -528,7 +643,76 @@ Tree HistBuilder::Build(const intp* rows, std::vector<std::int32_t>* leaf_of) {
 
   tree.max_depth = max_depth_seen;
   if (leaf_of != nullptr && !on_device) leaf_of->swap(node_of);
-  return tree;
+  if (params_.max_leaf_nodes < 0 && params_.ccp_alpha == 0.0) return tree;
+
+  // ---- nodes that best-first growth would not have made, and pruning ----
+  // The session (and so the device) keeps its numbering of the nodes; the tree
+  // that is returned has only the nodes that are left.
+  std::vector<intp> new_id(static_cast<size_t>(tree.node_count()));
+  for (size_t i = 0; i < new_id.size(); i++) new_id[i] = static_cast<intp>(i);
+  Tree kept = tree;
+  bool changed = false;
+  if (params_.max_leaf_nodes >= 0) {
+    const std::vector<std::uint8_t> chosen = BestFirst(tree);
+    std::vector<std::uint8_t> make_leaf(chosen.size(), 0);
+    for (size_t i = 0; i < chosen.size(); i++)
+      if (tree.nodes[i].left_child != kTreeLeaf && !chosen[i]) make_leaf[i] = changed = true;
+    if (changed) kept = CollapseTree(tree, make_leaf, &new_id);
+  }
+  if (params_.ccp_alpha != 0.0) {
+    std::vector<intp> then;
+    Tree pruned = PruneTree(kept, params_.ccp_alpha, &then);
+    if (pruned.node_count() != kept.node_count()) {
+      changed = true;
+      for (intp& id : new_id) id = then[static_cast<size_t>(id)];
+      kept = std::move(pruned);
+    }
+  }
+  if (!changed) return tree;
+  if (leaf_of != nullptr && !on_device)
+    for (std::int32_t& leaf : *leaf_of) leaf = static_cast<std::int32_t>(new_id[static_cast<size_t>(leaf)]);
+  if (session_tree != nullptr) {
+    *session_tree = std::move(tree);
+    for (size_t i = 0; i < new_id.size(); i++) {
+      const size_t to = static_cast<size_t>(new_id[i]);
+      if (kept.nodes[to].left_child != kTreeLeaf) continue;
+      TreeNode& node = session_tree->nodes[i];
+      node.left_child = node.right_child = kTreeLeaf;
+      node.split_kind = kSplitLeaf;
+      session_tree->hist_bin[i] = -1;
+      session_tree->value[i] = kept.value[to];
+    }
+  }
+  return kept;
+}
+
+// The nodes that best-first growth with max_leaf_nodes splits, among those whose
+// gain is known: always the node with the largest gain among the children of the
+// nodes split so far. Nodes that were not grown yet (the deepest ones) end their
+// branch, which can only leave more of the budget to the others: during growth
+// this marks every node that may still be needed, and at the end exactly the
+// nodes best-first growth splits.
+std::vector<std::uint8_t> HistBuilder::BestFirst(const Tree& tree) const {
+  const size_t n = static_cast<size_t>(tree.node_count());
+  std::vector<std::uint8_t> chosen(n, 0);
+  auto gain = [&](intp id) { return static_cast<size_t>(id) < gain_.size() ? gain_[static_cast<size_t>(id)] : -kInf; };
+  // the largest gain first; of equal gains the node made first
+  using Entry = std::pair<double, intp>;
+  auto later = [](const Entry& a, const Entry& b) { return a.first < b.first || (a.first == b.first && a.second > b.second); };
+  std::priority_queue<Entry, std::vector<Entry>, decltype(later)> frontier(later);
+  if (gain(0) > -kInf) frontier.push({gain(0), 0});
+  intp budget = params_.max_leaf_nodes - 1;
+  while (!frontier.empty() && budget > 0) {
+    const intp id = frontier.top().second;
+    frontier.pop();
+    chosen[static_cast<size_t>(id)] = 1;
+    budget--;
+    const TreeNode& node = tree.nodes[static_cast<size_t>(id)];
+    if (node.left_child == kTreeLeaf) continue;
+    for (intp child : {node.left_child, node.right_child})
+      if (gain(child) > -kInf) frontier.push({gain(child), child});
+  }
+  return chosen;
 }
 
 // ---- the CPU device -----------------------------------------------------------------
@@ -631,9 +815,10 @@ Tree BuildHistTree(const BinnedMatrix& binned, HistDevice* device, const intp* r
 }
 
 Tree BuildHistTreeOnDevice(const BinnedMatrix& binned, HistSession* session, intp n_rows, const intp* cols,
-                           intp n_cols, const HistTreeParams& params, int n_threads, Communicator* comm) {
+                           intp n_cols, const HistTreeParams& params, int n_threads, Communicator* comm,
+                           Tree* session_tree) {
   HistBuilder builder(binned, session, n_rows, cols, n_cols, params, n_threads, comm);
-  return builder.Build(nullptr, nullptr);
+  return builder.Build(nullptr, nullptr, session_tree);
 }
 
 }  // namespace ngb

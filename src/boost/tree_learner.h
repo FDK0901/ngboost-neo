@@ -93,13 +93,22 @@ struct HistContext {
   std::uint64_t batch_id = ~static_cast<std::uint64_t>(0);
 };
 
+// What a histogram tree of `spec` is grown with on a batch: the resolved sizes,
+// and the options beyond them. col_idx: the columns of the batch among the `p`
+// of the data; `seed`: the one drawn for this tree, or negative. `monotonic`
+// holds the constraints of the batch columns for as long as the result is used.
+HistTreeParams MakeHistTreeParams(const ExactTreeSpec& spec, const ExactTreeParams& resolved, const intp* col_idx,
+                                  intp n_cols, intp p, std::int64_t seed, std::vector<std::int8_t>* monotonic);
+// Whether such a tree draws random numbers and has no seed of its own.
+bool HistTreeNeedsSeed(const ExactTreeSpec& spec);
+
 // Histogram tree base learner (tree_method="hist"): the same hyper-parameters
 // as the exact tree, splits searched over quantile bins, on any device.
 class HistTreeLearner final : public BaseLearner {
  public:
   HistTreeLearner(const ExactTreeSpec& spec, std::shared_ptr<HistContext> context)
       : spec_(spec), context_(std::move(context)) {}
-  bool NeedsSeed() const override { return false; }
+  bool NeedsSeed() const override { return HistTreeNeedsSeed(spec_); }
   bool WantsNativeBatch() const override { return true; }
   bool WantsRawColumns() const override { return false; }
   // Workers of a distributed run must make their collective calls in the same

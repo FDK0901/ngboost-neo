@@ -14,6 +14,7 @@
 namespace ngb {
 
 class Communicator;
+struct SparseMatrix;
 
 constexpr int kMissingBin = 255;   // bin index of NaN
 constexpr int kBinSlots = 256;     // histogram slots per feature
@@ -37,6 +38,9 @@ struct BinnedMatrix {
   // single process holding all the data.
   static BinnedMatrix Build(const float* const* cols, intp n, intp p, int max_bin, int n_threads,
                             Communicator* comm = nullptr);
+  // The same from sparse columns (entries that are not stored are zeros). The
+  // values are never laid out as a dense matrix: one column at a time.
+  static BinnedMatrix Build(const SparseMatrix& x, int max_bin, int n_threads, Communicator* comm = nullptr);
 };
 
 }  // namespace ngb

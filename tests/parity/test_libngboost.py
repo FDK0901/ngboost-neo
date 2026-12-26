@@ -332,7 +332,7 @@ def test_errors():
     for kw, text in [(dict(distribution="Nope"), "unknown distribution"), (dict(n_estimators="x"), "not an integer"),
                      (dict(nope=1), "unknown option"), (dict(max_depth=0), "out of range"),
                      (dict(distribution="Gamma", score="CRPScore"), "has no CRPScore"),
-                     (dict(distribution="Gamma"), "targets > 0"), (dict(tree_method="hist", splitter="random"), "exact"),
+                     (dict(distribution="Gamma"), "targets > 0"), (dict(tree_method="hist", criterion="absolute_error"), "exact"),
                      (dict(monotonic_cst="1,0"), "monotonic_cst"), (dict(init_params="1"), "init_params"),
                      (dict(device="tpu"), "device")]:
         with pytest.raises(NgbError, match=text):
@@ -412,6 +412,31 @@ def test_distributed_equals_the_python_model(name):
     init = np.empty(L.ngb_model_n_params(models[0]))
     ok(L.ngb_model_init_params(models[0], ptr(init)))
     assert init.tobytes() == np.asarray(ref.init_params, dtype=float).ravel().tobytes()
+
+
+@same_math
+@pytest.mark.parametrize("base", [
+    dict(max_leaf_nodes=8, max_depth=6, ccp_alpha=0.005),
+    dict(max_depth=4, monotonic_cst=[1, 0, -1, 0, 0]),
+    dict(max_depth=5, max_features=3, splitter="random"),
+    dict(max_leaf_nodes=10, max_depth=None, max_features="sqrt"),
+])
+def test_histogram_options(base):
+    """The tree options of histogram mode: the library and the Python package grow the same trees."""
+    import ngboost_neo
+
+    X, y = problem("Normal", 1500)
+    kw = dict(n_estimators=10, learning_rate=0.1, col_sample=0.8, random_state=5)
+    ref = ngboost_neo.NGBRegressor(Base=DecisionTreeRegressor(**base), tree_method="hist", verbose=False, **kw).fit(X, y)
+    text = {k: (",".join(map(str, v)) if isinstance(v, list) else v) for k, v in base.items()}
+    m = train(options(tree_method="hist", **text, **kw), dataset(X, y))
+    assert predict(m, X).tobytes() == np.ascontiguousarray(ref.pred_param(X)).tobytes()
+    Xs = sparse.csr_matrix(X * (np.abs(X) > 0.5))
+    a, b = (predict(train(options(tree_method="hist", **text, **kw), dataset(Z, y)), Xs) for Z in (Xs, Xs.toarray()))
+    assert a.tobytes() == b.tobytes()
+    for bad in (dict(criterion="absolute_error"), dict(categorical_features="1"), dict(max_depth="none"), dict(monotonic_cst="1,0")):
+        with pytest.raises(NgbError):
+            train(options(tree_method="hist", **bad), dataset(X, y))
 
 
 def test_distributed_equals_one_process():

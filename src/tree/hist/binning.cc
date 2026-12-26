@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
 
 #include "collective/communicator.h"
 #include "core/parallel.h"
+#include "data/sparse.h"
 
 namespace ngb {
 
@@ -79,8 +81,12 @@ void ApplyCuts(const float* col, intp n, const std::vector<float>& cuts, std::ui
 
 }  // namespace
 
-BinnedMatrix BinnedMatrix::Build(const float* const* cols, intp n, intp p, int max_bin, int n_threads,
-                                 Communicator* comm) {
+namespace {
+
+// column(f, scratch): the n values of feature f, in `scratch` if they have to be made.
+using ColumnSource = std::function<const float*(intp, std::vector<float>*)>;
+
+BinnedMatrix BuildFrom(const ColumnSource& column, intp n, intp p, int max_bin, int n_threads, Communicator* comm) {
   BinnedMatrix b;
   b.n = n;
   b.p = p;
@@ -93,11 +99,11 @@ BinnedMatrix BinnedMatrix::Build(const float* const* cols, intp n, intp p, int m
   if (comm == nullptr) {
     const intp stride = n > kSketchRows ? (n + kSketchRows - 1) / kSketchRows : 1;
     ParallelTasks(p, n_threads, [&](intp f) {
-      std::vector<float> v;
+      std::vector<float> v, scratch;
       v.reserve(static_cast<size_t>(n / stride + 1));
-      SampleValues(cols[f], n, stride, &v);
+      SampleValues(column(f, &scratch), n, stride, &v);
       b.cuts[static_cast<size_t>(f)] = CutsFromValues(v, n_value_bins);
-      ApplyCuts(cols[f], n, b.cuts[static_cast<size_t>(f)], b.data.data() + f * n);
+      ApplyCuts(column(f, &scratch), n, b.cuts[static_cast<size_t>(f)], b.data.data() + f * n);
     });
     return b;
   }
@@ -108,7 +114,10 @@ BinnedMatrix BinnedMatrix::Build(const float* const* cols, intp n, intp p, int m
   comm->SumI64(&n_global, 1);
   const intp stride = n_global > kSketchRows ? (n_global + kSketchRows - 1) / kSketchRows : 1;
   std::vector<std::vector<float>> samples(static_cast<size_t>(p));
-  ParallelTasks(p, n_threads, [&](intp f) { SampleValues(cols[f], n, stride, &samples[static_cast<size_t>(f)]); });
+  ParallelTasks(p, n_threads, [&](intp f) {
+    std::vector<float> scratch;
+    SampleValues(column(f, &scratch), n, stride, &samples[static_cast<size_t>(f)]);
+  });
   std::vector<std::uint8_t> packed;
   for (intp f = 0; f < p; f++) {
     const std::uint64_t count = samples[static_cast<size_t>(f)].size();
@@ -156,9 +165,27 @@ BinnedMatrix BinnedMatrix::Build(const float* const* cols, intp n, intp p, int m
     pos += static_cast<size_t>(sizes[static_cast<size_t>(f)]);
   }
   ParallelTasks(p, n_threads, [&](intp f) {
-    ApplyCuts(cols[f], n, b.cuts[static_cast<size_t>(f)], b.data.data() + f * n);
+    std::vector<float> scratch;
+    ApplyCuts(column(f, &scratch), n, b.cuts[static_cast<size_t>(f)], b.data.data() + f * n);
   });
   return b;
+}
+
+}  // namespace
+
+BinnedMatrix BinnedMatrix::Build(const float* const* cols, intp n, intp p, int max_bin, int n_threads,
+                                 Communicator* comm) {
+  return BuildFrom([cols](intp f, std::vector<float>*) { return cols[f]; }, n, p, max_bin, n_threads, comm);
+}
+
+BinnedMatrix BinnedMatrix::Build(const SparseMatrix& x, int max_bin, int n_threads, Communicator* comm) {
+  auto column = [&x](intp f, std::vector<float>* scratch) {
+    scratch->assign(static_cast<size_t>(x.n), 0.0f);
+    for (std::int32_t q = x.indptr[static_cast<size_t>(f)]; q < x.indptr[static_cast<size_t>(f) + 1]; q++)
+      (*scratch)[static_cast<size_t>(x.indices[static_cast<size_t>(q)])] = x.data[static_cast<size_t>(q)];
+    return static_cast<const float*>(scratch->data());
+  };
+  return BuildFrom(column, x.n, x.p, max_bin, n_threads, comm);
 }
 
 }  // namespace ngb

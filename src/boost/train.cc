@@ -6,11 +6,12 @@
 
 namespace ngb {
 
-std::shared_ptr<HistContext> MakeHistContext(const FeatureMatrix& features, int max_bin, const DeviceSpec& device,
+std::shared_ptr<HistContext> MakeHistContext(const DataRef& data, int max_bin, const DeviceSpec& device,
                                              int n_threads, Communicator* comm) {
   auto context = std::make_shared<HistContext>();
   PoolScope pool(n_threads);
-  context->binned = &features.EnsureBinned(max_bin, n_threads, comm);
+  context->binned = data.features != nullptr ? &data.features->EnsureBinned(max_bin, n_threads, comm)
+                                             : &data.sparse->EnsureBinned(max_bin, n_threads, comm);
   context->comm = comm;
   switch (device.kind) {
 #if defined(NGB_USE_CUDA) || defined(NGB_USE_HIP)

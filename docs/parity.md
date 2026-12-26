@@ -87,6 +87,30 @@ rounding. For Metal, `tools/gen_metal.py` translates the same file to pairs of
 float32. So the exact mode and the GPU cannot drift apart in their formulas;
 `tests/hist/test_on_device.py` compares the two for every pair.
 
+## The tree options in histogram mode
+
+`splitter`, `max_features`, `max_leaf_nodes`, `ccp_alpha` and `monotonic_cst`
+keep their meaning when splits are searched over bins (`src/tree/hist/hist_builder.cc`):
+
+- Monotonic constraints, feature subsets and random cuts are rules about which
+  splits a node may take. The host applies them to the histograms, so the device
+  that built the histograms does not matter.
+- `max_leaf_nodes` is best-first growth. Trees are still grown level by level,
+  but at every level only the nodes that best-first growth could still reach are
+  split; when all gains are known, the nodes it would not have split are made
+  leaves again. `ccp_alpha` prunes after that, with the exact mode's routine.
+- The random choices come from a stream per tree and node, so they are the same
+  on every worker of a distributed fit, on every device and for any number of
+  threads.
+
+Where bins lose nothing (at most 255 values per feature) these trees are the
+exact mode's, with leaf limits, pruning and constraints
+(`tests/hist/test_hist_options.py`). A random cut is drawn evenly between the
+smallest and the largest cut that separates values of the node, where
+scikit-learn draws between the smallest and the largest value: the same kind of
+tree, not the same tree. Medians (`criterion="absolute_error"`) and sets of
+categories cannot be read off these histograms.
+
 ## Known gaps
 
 - A user-supplied base learner whose `predict` returns float32 (XGBoost's

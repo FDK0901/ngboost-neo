@@ -157,11 +157,13 @@ scikit-learn < 1.3) fail in the reference itself and fail here in the same way.
   SciPy versions are expected to work but are not verified. scikit-learn has to
   be 1.10: trees are exchanged in its private memory layout. Windows has not been built or tested (no such
   machine was available).
-- `tree_method="hist"` needs `max_depth` between 1 and 12 and uses at most 255
-  bins per feature. Sparse features are made dense for it. The tree options
-  `criterion`, `splitter`, `max_features`, `max_leaf_nodes`, `ccp_alpha` and
-  `monotonic_cst` belong to the exact mode; with `"hist"` such trees are fitted
-  by scikit-learn.
+- `tree_method="hist"` grows trees of at most 12 levels (`max_depth` between 1 and
+  12, or `max_leaf_nodes`) and uses at most 255 bins per feature. It takes the
+  tree options `splitter`, `max_features`, `max_leaf_nodes`, `ccp_alpha` and
+  `monotonic_cst`, on every device and distributed, and bins sparse features
+  column by column without a dense copy. `criterion` other than squared error
+  and `categorical_features` belong to the exact mode; with `"hist"` such trees
+  are fitted by scikit-learn, on the CPU.
 - Distributed fits run natively only: built-in distributions with a native
   score, tree base learners, no Python callbacks. The targets are brought to
   the client once to fit the starting parameters.

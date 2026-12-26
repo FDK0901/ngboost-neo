@@ -1203,8 +1203,8 @@ class Grower {
   Tree tree_;
 };
 
-// _build_pruned_tree_ccp
-Tree Prune(const Tree& t, double ccp_alpha) {
+// _cost_complexity_prune: the nodes that are leaves after pruning with ccp_alpha
+std::vector<std::uint8_t> PrunedLeaves(const Tree& t, double ccp_alpha) {
   const size_t n = t.nodes.size();
   const double total = t.nodes[0].weighted_n_node_samples;
   std::vector<double> r_node(n), r_branch(n, 0.0);
@@ -1269,19 +1269,29 @@ Tree Prune(const Tree& t, double ccp_alpha) {
       r_branch[static_cast<size_t>(up)] += diff;
     }
   }
+  return leaves;
+}
+
+}  // namespace
+
+Tree CollapseTree(const Tree& t, const std::vector<std::uint8_t>& make_leaf, std::vector<intp>* new_id) {
   Tree out;
   out.n_features = t.n_features;
+  out.categories = t.categories;
+  out.category_has_nan = t.category_has_nan;
+  if (new_id != nullptr) new_id->assign(t.nodes.size(), -1);
   struct Rec {
     intp from, depth, parent;
     bool is_left;
   };
   std::vector<Rec> todo{{0, 0, kTreeUndefined, false}};
+  std::vector<intp> below;
   intp deepest = -1;
   while (!todo.empty()) {
     const Rec r = todo.back();
     todo.pop_back();
     const TreeNode& from = t.nodes[static_cast<size_t>(r.from)];
-    const bool leaf = leaves[static_cast<size_t>(r.from)] != 0;
+    const bool leaf = from.left_child == kTreeLeaf || make_leaf[static_cast<size_t>(r.from)] != 0;
     TreeNode node = from;
     if (leaf) {
       node.left_child = kTreeLeaf;
@@ -1295,9 +1305,23 @@ Tree Prune(const Tree& t, double ccp_alpha) {
     const intp id = out.node_count();
     out.nodes.push_back(node);
     out.value.push_back(t.value[static_cast<size_t>(r.from)]);
+    if (!t.hist_bin.empty()) out.hist_bin.push_back(leaf ? -1 : t.hist_bin[static_cast<size_t>(r.from)]);
     if (r.parent != kTreeUndefined) {
       TreeNode& up = out.nodes[static_cast<size_t>(r.parent)];
       (r.is_left ? up.left_child : up.right_child) = id;
+    }
+    if (new_id != nullptr) {
+      // this node, and with it everything that was below a node made a leaf
+      below.assign(1, r.from);
+      while (!below.empty()) {
+        const size_t at = static_cast<size_t>(below.back());
+        below.pop_back();
+        (*new_id)[at] = id;
+        if (leaf && t.nodes[at].left_child != kTreeLeaf) {
+          below.push_back(t.nodes[at].left_child);
+          below.push_back(t.nodes[at].right_child);
+        }
+      }
     }
     if (!leaf) {
       todo.push_back({from.right_child, r.depth + 1, id, false});
@@ -1309,7 +1333,9 @@ Tree Prune(const Tree& t, double ccp_alpha) {
   return out;
 }
 
-}  // namespace
+Tree PruneTree(const Tree& tree, double ccp_alpha, std::vector<intp>* new_id) {
+  return CollapseTree(tree, PrunedLeaves(tree, ccp_alpha), new_id);
+}
 
 Tree BuildGeneralTree(const float* const* cols, const SparseMatrix* sparse, intp n_rows, intp n_features,
                       const double* y, const double* sample_weight, const std::uint8_t* missing_mask,
@@ -1351,7 +1377,7 @@ Tree BuildGeneralTree(const float* const* cols, const SparseMatrix* sparse, intp
                                     sample_weight, params, rand_r_state)
                .Build();
   }
-  return params.ccp_alpha == 0.0 ? tree : Prune(tree, params.ccp_alpha);
+  return params.ccp_alpha == 0.0 ? tree : PruneTree(tree, params.ccp_alpha);
 }
 
 }  // namespace ngb

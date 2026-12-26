@@ -41,8 +41,6 @@ struct Dataset {
   static std::unique_ptr<Dataset> Csr(const std::int64_t* indptr, const std::int64_t* indices, const double* data,
                                       intp n, intp p);
   std::unique_ptr<Dataset> Rows(const std::vector<std::int64_t>& rows) const;
-  // The sparse features as a dense matrix (for histograms).
-  FeatureMatrix Densify(int n_threads) const;
 };
 
 // All options by name (include/ngboost.h documents them).

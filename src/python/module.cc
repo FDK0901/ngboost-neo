@@ -734,7 +734,7 @@ NB_MODULE(_core, m) {
               const int max_bin = Get<int>(d, "max_bin");  // read before the GIL is released
               const ngb::DeviceSpec dev = ngb::ParseDevice(GetOr<std::string>(cfg, "device", "cpu"));
               nb::gil_scoped_release release;
-              hist_context = ngb::MakeHistContext(train.features, max_bin, dev, c.n_threads, c.comm);
+              hist_context = ngb::MakeHistContext(train_ref, max_bin, dev, c.n_threads, c.comm);
             }
             owned.push_back(std::make_unique<ngb::HistTreeLearner>(TreeSpecFromDict(d), hist_context));
             hist_specs.push_back(TreeSpecFromDict(d));

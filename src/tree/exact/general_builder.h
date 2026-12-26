@@ -38,4 +38,12 @@ Tree BuildGeneralTree(const float* const* cols, const SparseMatrix* sparse, intp
                       const double* y, const double* sample_weight, const std::uint8_t* missing_mask,
                       const GeneralTreeParams& params, std::uint32_t rand_r_state);
 
+// `tree` without the subtrees below the nodes marked in `make_leaf`, which become
+// leaves. new_id, if given: for every node of `tree` its number in the result, or
+// that of the node it was merged into.
+Tree CollapseTree(const Tree& tree, const std::vector<std::uint8_t>& make_leaf, std::vector<intp>* new_id = nullptr);
+
+// Minimal cost-complexity pruning: scikit-learn's ccp_alpha.
+Tree PruneTree(const Tree& tree, double ccp_alpha, std::vector<intp>* new_id = nullptr);
+
 }  // namespace ngb

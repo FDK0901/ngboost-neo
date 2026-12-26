@@ -312,14 +312,6 @@ std::unique_ptr<Dataset> Dataset::Csr(const std::int64_t* indptr, const std::int
   return d;
 }
 
-FeatureMatrix Dataset::Densify(int n_threads) const {
-  std::vector<float> x(static_cast<size_t>(n * p), 0.0f);
-  for (intp j = 0; j < p; j++)
-    for (std::int32_t q = sparse.indptr[static_cast<size_t>(j)]; q < sparse.indptr[static_cast<size_t>(j) + 1]; q++)
-      x[static_cast<size_t>(sparse.indices[static_cast<size_t>(q)] * p + j)] = sparse.data[static_cast<size_t>(q)];
-  return FeatureMatrix::FromRowMajor(x.data(), n, p, n_threads);
-}
-
 std::unique_ptr<Dataset> Dataset::Rows(const std::vector<std::int64_t>& rows) const {
   auto d = std::make_unique<Dataset>();
   d->n = static_cast<intp>(rows.size());
@@ -791,10 +783,12 @@ void FitWith(Estimator* self, Communicator* comm, const Dataset& train_in, const
   if (static_cast<intp>(tree.categorical.size()) > train->p)
     Invalid("categorical_features names a column the data does not have");
   if (hist) {
-    if (tree.general()) Invalid("tree_method=hist does not take the options criterion, splitter, max_features, "
-                                "max_leaf_nodes, ccp_alpha, monotonic_cst and categorical_features; "
-                                "tree_method=exact does");
-    if (!tree.has_max_depth || tree.max_depth > 12) Invalid("tree_method=hist needs a max_depth between 1 and 12");
+    if (tree.criterion != TreeCriterion::kSquaredError || tree.has_categorical())
+      Invalid("tree_method=hist does not take the options criterion and categorical_features; tree_method=exact does");
+    if (tree.has_max_depth ? tree.max_depth > 12 : tree.max_leaf_nodes < 0)
+      Invalid("tree_method=hist needs a max_depth between 1 and 12 (without one, max_leaf_nodes)");
+    if (!tree.monotonic.empty() && static_cast<intp>(tree.monotonic.size()) != train->p)
+      Invalid("monotonic_cst needs one value per feature");
   }
 
   // ---- distribution ----
@@ -864,16 +858,10 @@ void FitWith(Estimator* self, Communicator* comm, const Dataset& train_in, const
   e.n_features = train->p;
 
   // ---- learners ----
-  FeatureMatrix dense_train;
   DataRef train_ref = RefOf(*train, 0), val_ref;
   if (val != nullptr) val_ref = RefOf(*val, 1);
-  if (hist && train->is_sparse) {
-    dense_train = train->Densify(threads);
-    train_ref.sparse = nullptr;
-    train_ref.features = &dense_train;
-  }
   std::shared_ptr<HistContext> context;
-  if (hist) context = MakeHistContext(*train_ref.features, static_cast<int>(r.Int("max_bin")), device, threads, comm);
+  if (hist) context = MakeHistContext(train_ref, static_cast<int>(r.Int("max_bin")), device, threads, comm);
   std::vector<std::unique_ptr<BaseLearner>> learners;
   TrainJob job;
   for (intp j = 0; j < k; j++) {

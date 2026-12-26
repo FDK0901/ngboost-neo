@@ -1001,13 +1001,13 @@ class NGBoost:
             }
 
         # ---- base learners: native exact tree or the Python estimators ----
-        # histograms are built from dense columns
+        # histograms: sparse columns are binned one at a time
         native_X, native_X_val = X, X_val
         if method == "hist":
             if issparse(X):
-                native_X = X.astype(np.float32).toarray()
+                native_X = _native.sparse_for_histograms(X)
             if has_val and issparse(X_val):
-                native_X_val = X_val.astype(np.float32).toarray()
+                native_X_val = _native.sparse_for_histograms(X_val)
         tree_specs = [
             _native.tree_spec(base, method, self.max_bin) if not degenerate else None
             for base in base_learners

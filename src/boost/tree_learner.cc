@@ -174,8 +174,39 @@ std::unique_ptr<FittedLearner> ExactTreeLearner::Fit(const FitBatch& batch, cons
   return std::make_unique<FittedTree>(std::move(tree));
 }
 
+bool HistTreeNeedsSeed(const ExactTreeSpec& spec) {
+  return !spec.has_random_state && (spec.random_splitter || spec.max_features != ExactTreeSpec::kAll);
+}
+
+HistTreeParams MakeHistTreeParams(const ExactTreeSpec& spec, const ExactTreeParams& resolved, const intp* col_idx,
+                                  intp n_cols, intp p, std::int64_t seed, std::vector<std::int8_t>* monotonic) {
+  HistTreeParams params;
+  // (level-wise growth on a device: at most 12 levels)
+  params.max_depth = std::min<intp>(resolved.max_depth, 12);
+  params.min_samples_split = resolved.min_samples_split;
+  params.min_samples_leaf = resolved.min_samples_leaf;
+  params.min_weight_leaf = resolved.min_weight_leaf;
+  params.min_impurity_decrease = resolved.min_impurity_decrease;
+  params.random_splitter = spec.random_splitter;
+  const intp max_features = ResolveMaxFeatures(spec, n_cols);
+  params.max_features = max_features >= n_cols ? 0 : std::max<intp>(1, max_features);
+  params.max_leaf_nodes = spec.max_leaf_nodes;
+  params.ccp_alpha = spec.ccp_alpha;
+  params.seed = spec.has_random_state ? spec.random_state : static_cast<std::uint64_t>(seed < 0 ? 0 : seed);
+  if (!spec.monotonic.empty()) {
+    if (static_cast<intp>(spec.monotonic.size()) != p)
+      throw std::invalid_argument("monotonic_cst has shape " + std::to_string(spec.monotonic.size()) +
+                                  " but the input data X has " + std::to_string(p) + " features.");
+    monotonic->resize(static_cast<size_t>(n_cols));
+    for (intp j = 0; j < n_cols; j++)
+      (*monotonic)[static_cast<size_t>(j)] = spec.monotonic[static_cast<size_t>(col_idx == nullptr ? j : col_idx[j])];
+    params.monotonic = monotonic->data();
+  }
+  return params;
+}
+
 std::unique_ptr<FittedLearner> HistTreeLearner::Fit(const FitBatch& batch, const double* g,
-                                                    const double* w, std::int64_t) {
+                                                    const double* w, std::int64_t seed) {
   HistContext& ctx = *context_;
   ExactTreeParams resolved = ResolveExactTreeParams(spec_, batch.rows.n, w);
   if (ctx.comm != nullptr) {
@@ -189,12 +220,9 @@ std::unique_ptr<FittedLearner> HistTreeLearner::Fit(const FitBatch& batch, const
     global.min_weight_leaf = spec.min_weight_fraction_leaf * w_all;
     resolved = global;
   }
-  HistTreeParams params;
-  params.max_depth = resolved.max_depth;
-  params.min_samples_split = resolved.min_samples_split;
-  params.min_samples_leaf = resolved.min_samples_leaf;
-  params.min_weight_leaf = resolved.min_weight_leaf;
-  params.min_impurity_decrease = resolved.min_impurity_decrease;
+  std::vector<std::int8_t> monotonic;
+  const HistTreeParams params =
+      MakeHistTreeParams(spec_, resolved, batch.col_idx, batch.n_cols, batch.data.p, seed, &monotonic);
   std::vector<std::int32_t> leaf_of;
   std::unique_lock<std::mutex> lock(ctx.mutex);
   if (ctx.batch_id != batch.batch_id) {
@@ -215,6 +243,12 @@ void FittedHistTree::PredictBatch(const FitBatch& batch, double* out) const {
     return;
   }
   // The leaves were already released: route the rows again.
+  if (batch.data.features == nullptr) {
+    std::vector<double> all(static_cast<size_t>(batch.data.n));
+    PredictTreeAll(tree_, batch.data, batch.col_idx, batch.n_cols, 1, all.data());
+    for (intp i = 0; i < n; i++) out[i] = all[static_cast<size_t>(batch.rows.idx == nullptr ? i : batch.rows.idx[i])];
+    return;
+  }
   const FeatureMatrix& fm = *batch.data.features;
   std::vector<const float*> cols(static_cast<size_t>(batch.n_cols));
   for (intp j = 0; j < batch.n_cols; j++) cols[static_cast<size_t>(j)] = fm.cols[static_cast<size_t>(batch.col_idx[j])];

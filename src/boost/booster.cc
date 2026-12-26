@@ -598,6 +598,9 @@ FitOutput FitLoopOnDevice(Model* model, const BoosterConfig& cfg, HistContext* c
     IterationRecord rec;
     rec.learners.resize(static_cast<size_t>(k));
     rec.seeds.assign(static_cast<size_t>(k), -1);
+    // one seed per tree that draws random numbers, in the order of FitLoop
+    for (intp j = 0; j < k; j++)
+      if (HistTreeNeedsSeed(specs[static_cast<size_t>(j)])) rec.seeds[static_cast<size_t>(j)] = rng->RandInt(0, 2147483647);
     for (intp j = 0; j < k; j++) {
       const ExactTreeSpec& spec = specs[static_cast<size_t>(j)];
       ExactTreeParams resolved = ResolveExactTreeParams(spec, nb, wb);
@@ -611,15 +614,15 @@ FitOutput FitLoopOnDevice(Model* model, const BoosterConfig& cfg, HistContext* c
         global.min_weight_leaf = spec.min_weight_fraction_leaf * w_all;
         resolved = global;
       }
-      HistTreeParams params;
-      params.max_depth = resolved.max_depth;
-      params.min_samples_split = resolved.min_samples_split;
-      params.min_samples_leaf = resolved.min_samples_leaf;
-      params.min_weight_leaf = resolved.min_weight_leaf;
-      params.min_impurity_decrease = resolved.min_impurity_decrease;
+      std::vector<std::int8_t> monotonic;
+      const HistTreeParams params = MakeHistTreeParams(spec, resolved, col_idx.data(), n_cols, p,
+                                                       rec.seeds[static_cast<size_t>(j)], &monotonic);
       std::unique_ptr<HistSession> session = trainer->TreeSession(j);
-      Tree tree = BuildHistTreeOnDevice(binned, session.get(), nb, col_idx.data(), n_cols, params, nt, comm);
-      trainer->SetProjection(j, tree);
+      Tree session_tree;
+      Tree tree = BuildHistTreeOnDevice(binned, session.get(), nb, col_idx.data(), n_cols, params, nt, comm,
+                                        &session_tree);
+      // (the device places the values by its own numbering of the nodes)
+      trainer->SetProjection(j, session_tree.nodes.empty() ? tree : session_tree);
       rec.learners[static_cast<size_t>(j)] =
           std::make_unique<FittedHistTree>(std::move(tree), std::vector<std::int32_t>());
     }

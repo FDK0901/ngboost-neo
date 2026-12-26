@@ -2,9 +2,11 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "ngb/config.h"
+#include "tree/hist/binning.h"
 
 namespace ngb {
 
@@ -13,6 +15,15 @@ struct SparseMatrix {
   std::vector<std::int32_t> indptr;   // p + 1
   std::vector<std::int32_t> indices;  // row of each entry
   std::vector<float> data;
+
+  // Quantile bins for the histogram tree builders, computed on first use.
+  const BinnedMatrix& EnsureBinned(int max_bin, int n_threads, Communicator* comm = nullptr) const {
+    if (!binned_ || binned_max_bin_ != max_bin || comm != nullptr) {
+      binned_ = std::make_shared<BinnedMatrix>(BinnedMatrix::Build(*this, max_bin, n_threads, comm));
+      binned_max_bin_ = max_bin;
+    }
+    return *binned_;
+  }
 
   // X[rows, :][:, cols]; rows null: all of them.
   SparseMatrix Select(const intp* rows, intp n_rows, const intp* cols, intp n_cols) const {
@@ -49,6 +60,10 @@ struct SparseMatrix {
     }
     return out;
   }
+
+ private:
+  mutable std::shared_ptr<BinnedMatrix> binned_;
+  mutable int binned_max_bin_ = 0;
 };
 
 }  // namespace ngb

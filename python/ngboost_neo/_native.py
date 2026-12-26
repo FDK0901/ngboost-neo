@@ -376,7 +376,10 @@ def tree_spec(base, method="exact", max_bin=256):
     if params["categorical_features"] is not None and options is not None:
         # decided against the data, by resolve_categorical()
         options["categorical_features"] = params["categorical_features"]
-    if options is None or (options and method == "hist"):
+    if options is None:
+        return None
+    if method == "hist" and ("criterion" in options or "categorical_features" in options):
+        # medians and category sets are not made from histograms: scikit-learn's trees
         return None
 
     spec = {"kind": "exact_tree", **options}
@@ -422,10 +425,12 @@ def tree_spec(base, method="exact", max_bin=256):
     else:
         return None
     if method == "hist":
-        if spec["max_depth"] is None or spec["max_depth"] > 12:
+        unlimited = spec["max_depth"] is None and "max_leaf_nodes" not in spec
+        if unlimited or (spec["max_depth"] is not None and spec["max_depth"] > 12):
             raise ValueError(
                 "tree_method='hist' grows trees level by level and needs the base "
-                "learner's max_depth to be between 1 and 12."
+                "learner's max_depth to be between 1 and 12 (with max_leaf_nodes it "
+                "may be None: such trees are at most 12 levels deep)."
             )
         if not _is_int(max_bin) or not 2 <= max_bin <= 256:
             raise ValueError("max_bin must be an integer between 2 and 256.")
@@ -487,6 +492,18 @@ def python_learner_spec(base):
 # ---------------------------------------------------------------------------
 # datasets
 # ---------------------------------------------------------------------------
+
+
+def sparse_for_histograms(X):
+    """X as the histogram builder takes it: a canonical CSC matrix, which is binned
+    column by column without a dense copy, or a dense array if X stores values
+    that are not finite (missing values have a bin of their own)."""
+    csc = X.tocsc(copy=True) if X.format == "csc" else X.tocsc()
+    csc.sum_duplicates()
+    csc.sort_indices()
+    if csc.dtype.kind in "fiub" and csc.nnz < 2**31 and np.all(np.isfinite(csc.data)):
+        return csc
+    return X.astype(np.float32).toarray()
 
 
 def make_dataset(token, X, want_features, threads):

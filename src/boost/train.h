@@ -13,7 +13,8 @@
 namespace ngb {
 
 // The binned features on the device the histograms are built on.
-std::shared_ptr<HistContext> MakeHistContext(const FeatureMatrix& features, int max_bin, const DeviceSpec& device,
+// (`data` has dense or sparse features)
+std::shared_ptr<HistContext> MakeHistContext(const DataRef& data, int max_bin, const DeviceSpec& device,
                                              int n_threads, Communicator* comm);
 
 struct TrainJob {

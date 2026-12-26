@@ -104,7 +104,8 @@ NGB_API void ngb_dataset_free(ngb_dataset* data);
  *   max_leaf_nodes, min_samples_split, min_samples_leaf (counts, or fractions with
  *   a point), min_weight_fraction_leaf, min_impurity_decrease, ccp_alpha,
  *   monotonic_cst, tree_random_state, and categorical_features (column numbers:
- *   their values are category labels, any numbers; tree_method=exact only) */
+ *   their values are category labels, any numbers). tree_method=hist takes all of
+ *   them but criterion and categorical_features, and trees of at most 12 levels. */
 typedef struct ngb_options ngb_options;
 NGB_API int ngb_options_new(ngb_options** out);
 NGB_API int ngb_options_set(ngb_options* options, const char* key, const char* value);
