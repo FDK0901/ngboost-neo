@@ -14,7 +14,7 @@ from ngboost.helpers import Y_from_censored
 from ngboost.manifold import manifold
 from ngboost.scores import CRPScore, LogScore
 
-from ngboost_neo import _core
+from ngboost_neo import _core, _native
 
 from parity_utils import stable_seed
 
@@ -114,6 +114,8 @@ def assert_same(name, got, expect, strict_nan=True):
 @pytest.mark.parametrize("regime", ["typical", "wide", "extreme"])
 def test_kernel_matches_reference(case, score, regime):
     name, ref_cls, kernel, size, param, censored, _, kind = case
+    if kernel == "LogNormal" and score.__name__ == "LogScore" and not _native.log_ndtr_matches():
+        pytest.skip("this build's log_ndtr differs from SciPy's in the last bit (GCC before 14 on arm64): LogNormal's log score is left to its Python class, which test_special checks")
     rng = np.random.RandomState(stable_seed(name, score.__name__, regime))
     k = ref_cls.n_params
     params = np.ascontiguousarray(make_params(k, regime, rng, name))

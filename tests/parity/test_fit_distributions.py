@@ -14,6 +14,7 @@ import ngboost_neo.scores as NS
 from ngboost.distns.cauchy import CauchyFixedVar as RefCauchyFixedVar
 from ngboost_neo.distns.cauchy import CauchyFixedVar as NeoCauchyFixedVar
 
+from ngboost_neo import _native
 from parity_utils import assert_models_identical
 
 warnings.filterwarnings("ignore")
@@ -63,7 +64,9 @@ def test_regression_fit(data, name, score, target, kw):
     neo = ngboost_neo.NGBRegressor(Dist=dist(ND, name), Score=getattr(NS, score), **common)
     neo.fit(X, y)
     report = neo._state().report
-    assert report["distribution"] is True and report["trees"] == [True] * neo.Manifold.n_params
+    # (a build whose log_ndtr is not SciPy's leaves LogNormal's log score to its class)
+    native = not (name == "LogNormal" and score == "LogScore" and not _native.log_ndtr_matches())
+    assert report["distribution"] is native and report["trees"] == [True] * neo.Manifold.n_params
     assert report["tree_method"] == "exact"
     assert_models_identical(ref, neo, X)
 

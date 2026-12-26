@@ -133,6 +133,8 @@ def test_float32_targets(name, score):
     # these take a logarithm (or a gamma function) of the float32 targets alone, which
     # NumPy computes in float32: the class does it
     by_class = name in ("Beta", "LogitNormal", "NegativeBinomial", "BetaBinomialEstN", "Gamma")
+    # (and a build whose log_ndtr is not SciPy's leaves LogNormal's log score to its class)
+    by_class = by_class or (name == "LogNormal" and score == "LogScore" and not _native.log_ndtr_matches())
     assert neo._state().report["distribution"] is not by_class
 
 

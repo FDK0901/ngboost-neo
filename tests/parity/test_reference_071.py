@@ -152,6 +152,10 @@ def test_gamma_gradient_for_small_targets(small):
 def test_censored_log_scores_in_the_tail(name):
     """logsf in place of log(1 - cdf + eps), and the hazard from logpdf - logsf: far
     beyond where the old forms stopped, with events and censored rows mixed."""
+    from ngboost_neo import _native
+
+    if name == "LogNormal" and not _native.log_ndtr_matches():
+        pytest.skip("this build's log_ndtr differs from SciPy's in the last bit (GCC before 14 on arm64)")
     k = getattr(RD, name).n_params
     z = np.array([-40.0, -8.0, -1.0, -1e-9, 0.0, 0.2, 1.0, 5.0, 10.0, 30.0, 40.0, 200.0, 1000.0, 1e5])
     time = np.concatenate([1.7 * np.abs(z) + 1e-12, np.exp(0.3 + 1.7 * np.clip(z, -300, 300)), [0.0, 1e-300, 1e300]])

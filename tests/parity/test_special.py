@@ -37,6 +37,11 @@ def _inputs(kind, rng):
     ("gamma", "any"), ("gammaln", "any"), ("loggamma", "any"), ("digamma", "any"),
 ])
 def test_unary(name, kind):
+    if name == "log_ndtr":
+        from ngboost_neo import _native
+
+        if not _native.log_ndtr_matches():
+            pytest.skip("this build's log_ndtr differs from SciPy's in the last bit (GCC before 14 on arm64): LogNormal's log score is left to its Python class, which test_special checks")
     rng = np.random.RandomState(stable_seed(name))
     x = _inputs(kind, rng)
     with np.errstate(all="ignore"):
@@ -105,7 +110,7 @@ def test_log_ndtr_is_checked_for_the_kernel_that_uses_it(monkeypatch):
     import ngboost_neo.distns as ND
     from ngboost_neo import _native
 
-    assert _native.log_ndtr_matches() is True
+    _native.log_ndtr_matches()  # True with GCC 14 or Clang; the rest holds either way
     monkeypatch.setattr(_native, "_LOG_NDTR_MATCH", False)
     rng = np.random.RandomState(0)
     X = rng.randn(200, 4)
