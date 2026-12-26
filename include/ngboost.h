@@ -80,6 +80,8 @@ NGB_API int ngb_dataset_set_event(ngb_dataset* data, const uint8_t* event, int64
 NGB_API int ngb_dataset_set_weight(ngb_dataset* data, const double* weight, int64_t n_rows);
 NGB_API int64_t ngb_dataset_rows(const ngb_dataset* data);
 NGB_API int64_t ngb_dataset_features(const ngb_dataset* data);
+/* The y_dim of the targets, 0 while there are none. */
+NGB_API int64_t ngb_dataset_target_dim(const ngb_dataset* data);
 NGB_API void ngb_dataset_free(ngb_dataset* data);
 
 /* ---- options ---------------------------------------------------------------- */

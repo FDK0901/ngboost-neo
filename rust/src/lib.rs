@@ -36,7 +36,8 @@ use std::os::raw::{c_char, c_int, c_void};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::ptr;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 /// The kind of an [`Error`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -330,6 +331,11 @@ impl Dataset {
         // SAFETY: a valid handle.
         unsafe { ffi::ngb_dataset_rows((self.0).0) as usize }
     }
+    /// Values per row of the targets; 0 without targets.
+    pub fn target_dim(&self) -> usize {
+        // SAFETY: a valid handle.
+        unsafe { ffi::ngb_dataset_target_dim((self.0).0) as usize }
+    }
     /// The number of features.
     pub fn n_features(&self) -> usize {
         // SAFETY: a valid handle.
@@ -515,11 +521,11 @@ impl<'a> Trainer<'a> {
 
     /// Runs the fit.
     pub fn train(mut self, options: &Options, data: &Dataset) -> Result<Model> {
-        let custom = Box::new(Custom {
-            distribution: self.distribution.take(),
-            learner: self.learner.take(),
-            raised: Mutex::new(None),
-        });
+        let custom = Custom::new(
+            self.distribution.take(),
+            self.learner.take(),
+            data.target_dim(),
+        );
         let (d, l) = (custom.distribution_table(), custom.learner_table());
         let val = self.validation.map_or(ptr::null(), |v| (v.0).0 as *const _);
         let mut h = ModelHandle(ptr::null_mut());
@@ -772,15 +778,16 @@ impl Model {
             *mut *mut ffi::ngb_model,
         ) -> c_int,
     ) -> Result<Model> {
-        let custom = Box::new(Custom {
-            distribution,
-            learner,
-            raised: Mutex::new(None),
-        });
+        let custom = Custom::new(distribution, learner, 1);
         let (d, l) = (custom.distribution_table(), custom.learner_table());
         let mut h = ModelHandle(ptr::null_mut());
         custom.check(f(table(&d), table(&l), &mut h.0))?;
-        Ok(Model { handle: h, custom })
+        let model = Model { handle: h, custom };
+        model
+            .custom
+            .y_dim
+            .store(model.target_dim(), Ordering::Relaxed);
+        Ok(model)
     }
 }
 

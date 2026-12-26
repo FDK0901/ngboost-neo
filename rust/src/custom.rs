@@ -4,6 +4,7 @@ use std::any::Any;
 use std::os::raw::{c_int, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// What a custom function may fail with.
@@ -48,11 +49,11 @@ pub trait Distribution: Send + Sync {
     fn has_sample(&self) -> bool {
         false
     }
-    /// One draw per row.
+    /// One draw per row, `y_dim` values each.
     fn sample(&self, _params: &[f64], _rng: &mut Rng, _out: &mut [f64]) -> CustomResult {
         Err("sample is not provided".into())
     }
-    /// The mean of each row, which `Model::predict` returns.
+    /// The mean of each row, `y_dim` values each, which `Model::predict` returns.
     fn mean(&self, _params: &[f64], _out: &mut [f64]) -> CustomResult {
         Err("mean is not provided".into())
     }
@@ -134,10 +135,24 @@ pub(crate) enum Raised {
 pub(crate) struct Custom {
     pub distribution: Option<Arc<dyn Distribution>>,
     pub learner: Option<Arc<dyn Learner>>,
-    pub raised: Mutex<Option<Raised>>,
+    /// Values per row of the targets.
+    pub y_dim: AtomicUsize,
+    raised: Mutex<Option<Raised>>,
 }
 
 impl Custom {
+    pub fn new(
+        distribution: Option<Arc<dyn Distribution>>,
+        learner: Option<Arc<dyn Learner>>,
+        y_dim: usize,
+    ) -> Box<Self> {
+        Box::new(Custom {
+            distribution,
+            learner,
+            y_dim: AtomicUsize::new(y_dim),
+            raised: Mutex::new(None),
+        })
+    }
     /// Runs a callback; no panic crosses into C++.
     fn guard(&self, f: impl FnOnce() -> CustomResult) -> c_int {
         let raised = match catch_unwind(AssertUnwindSafe(f)) {
@@ -280,15 +295,17 @@ unsafe extern "C" fn dist_sample(
         c.dist().sample(
             slice(p, n * c.dist().n_params()),
             &mut rng,
-            slice_mut(out, n),
+            slice_mut(out, n * c.y_dim.load(Ordering::Relaxed)),
         )
     })
 }
 unsafe extern "C" fn dist_mean(u: *mut c_void, p: *const f64, n: i64, out: *mut f64) -> c_int {
     let (c, n) = (custom(u), n as usize);
     c.guard(|| {
-        c.dist()
-            .mean(slice(p, n * c.dist().n_params()), slice_mut(out, n))
+        c.dist().mean(
+            slice(p, n * c.dist().n_params()),
+            slice_mut(out, n * c.y_dim.load(Ordering::Relaxed)),
+        )
     })
 }
 

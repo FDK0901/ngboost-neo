@@ -305,6 +305,71 @@ fn custom_code() {
     }
 }
 
+/// Two independent normals with scale 1; the metric is sampled.
+struct Pair;
+impl Distribution for Pair {
+    fn n_params(&self) -> usize {
+        2
+    }
+    fn fit(&self, t: Targets, params: &mut [f64]) -> CustomResult {
+        assert_eq!(t.y_dim, 2);
+        params.fill(0.0);
+        for (i, y) in t.y.iter().enumerate() {
+            params[i % 2] += y / (t.y.len() / 2) as f64;
+        }
+        Ok(())
+    }
+    fn score(&self, p: &[f64], t: Targets, out: &mut [f64]) -> CustomResult {
+        for (o, (p, y)) in out.iter_mut().zip(p.chunks(2).zip(t.y.chunks(2))) {
+            *o = 0.5 * ((p[0] - y[0]).powi(2) + (p[1] - y[1]).powi(2));
+        }
+        Ok(())
+    }
+    fn d_score(&self, p: &[f64], t: Targets, out: &mut [f64]) -> CustomResult {
+        for (o, (p, y)) in out.iter_mut().zip(p.iter().zip(t.y)) {
+            *o = p - y;
+        }
+        Ok(())
+    }
+    fn has_sample(&self) -> bool {
+        true
+    }
+    fn sample(&self, p: &[f64], rng: &mut Rng, out: &mut [f64]) -> CustomResult {
+        assert_eq!(out.len(), p.len());
+        for (o, p) in out.iter_mut().zip(p) {
+            *o = rng.normal(*p, 1.0);
+        }
+        Ok(())
+    }
+    fn mean(&self, p: &[f64], out: &mut [f64]) -> CustomResult {
+        out.copy_from_slice(p); // panics unless the lengths agree
+        Ok(())
+    }
+}
+
+#[test]
+fn custom_multivariate() {
+    let (x, y) = data(400, 1);
+    let both: Vec<f64> = y
+        .iter()
+        .zip(x.chunks(P))
+        .flat_map(|(y, r)| [*y, -2.0 * r[2]])
+        .collect();
+    let d = Dataset::dense(&x, P)
+        .unwrap()
+        .with_targets(&both, 2)
+        .unwrap();
+    let m = Trainer::new()
+        .distribution(Arc::new(Pair))
+        .train(&options(30), &d)
+        .unwrap();
+    assert!(m.train_loss()[29] < 0.5 * m.train_loss()[0]);
+    let mean = m.predict(&d).unwrap();
+    assert_eq!(mean, m.predict_params(&d).unwrap());
+    let again = Model::from_bytes(&m.to_bytes().unwrap(), Some(Arc::new(Pair)), None).unwrap();
+    assert_eq!(again.predict(&d).unwrap(), mean);
+}
+
 #[test]
 fn errors_and_panics() {
     let train = set(100, 1);

@@ -121,6 +121,7 @@ extern "C" {
     pub fn ngb_dataset_set_weight(d: *mut ngb_dataset, weight: *const f64, n: i64) -> c_int;
     pub fn ngb_dataset_rows(d: *const ngb_dataset) -> i64;
     pub fn ngb_dataset_features(d: *const ngb_dataset) -> i64;
+    pub fn ngb_dataset_target_dim(d: *const ngb_dataset) -> i64;
     pub fn ngb_dataset_free(d: *mut ngb_dataset);
 
     pub fn ngb_options_new(out: *mut *mut ngb_options) -> c_int;

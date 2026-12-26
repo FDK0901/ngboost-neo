@@ -259,6 +259,7 @@ int ngb_dataset_set_weight(ngb_dataset* data, const double* weight, int64_t n) {
 }
 int64_t ngb_dataset_rows(const ngb_dataset* data) { return data == nullptr ? 0 : data->d->n; }
 int64_t ngb_dataset_features(const ngb_dataset* data) { return data == nullptr ? 0 : data->d->p; }
+int64_t ngb_dataset_target_dim(const ngb_dataset* data) { return data == nullptr ? 0 : data->d->y_dim; }
 void ngb_dataset_free(ngb_dataset* data) { delete data; }
 
 /* ---- options ---- */
