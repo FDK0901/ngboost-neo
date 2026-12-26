@@ -11,7 +11,8 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 option(NGB_BUILD_PYTHON "Build the Python extension module" ON)
-option(NGB_BUILD_TESTS "Build the C++ unit tests" OFF)
+option(NGB_BUILD_LIB "Build libngboost, the library for C, C++ and Rust" OFF)
+option(NGB_BUILD_TESTS "Build the tests and examples of libngboost" OFF)
 option(NGB_USE_CUDA "Build the CUDA backend" OFF)
 option(NGB_USE_HIP "Build the ROCm/HIP backend" OFF)
 option(NGB_USE_MLX "Build the MLX backend" OFF)
@@ -37,6 +38,9 @@ set(NGB_CORE_SOURCES
   src/boost/native_manifold.cc
   src/boost/tree_learner.cc
   src/boost/booster.cc
+  src/boost/train.cc
+  src/api/distribution.cc
+  src/api/estimator.cc
   src/tree/exact/exact_builder.cc
   src/tree/exact/general_builder.cc
   src/tree/exact/exact_index.cc
@@ -175,6 +179,51 @@ if(NGB_USE_MLX)
   target_compile_definitions(ngbcore PUBLIC NGB_USE_MLX)
   target_link_libraries(ngbcore PUBLIC mlx)
   set(NGB_MLX_RPATH "${MLX_ROOT}/lib")
+endif()
+
+# ---- libngboost: the core without Python (include/ngboost.h) ---------------------
+if(NGB_BUILD_LIB OR NGB_BUILD_TESTS)
+  include(GNUInstallDirs)
+  set(NGB_API_SOURCES src/api/c_api.cc)
+  set(NGB_LIB_VERSION "${PROJECT_VERSION}")
+  # shared: only the ngb_* functions are visible
+  add_library(ngboost SHARED ${NGB_API_SOURCES})
+  target_link_libraries(ngboost PRIVATE ngbcore)
+  set_target_properties(ngboost PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR}
+    CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+  if(APPLE)
+    target_link_options(ngboost PRIVATE "LINKER:-exported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/src/api/exports.txt")
+  else()
+    target_link_options(ngboost PRIVATE "LINKER:--exclude-libs,ALL")
+  endif()
+  # static: one archive with everything in it, for a single self-contained program
+  add_library(ngboost_static STATIC ${NGB_API_SOURCES} ${NGB_CORE_SOURCES} $<TARGET_OBJECTS:ngbspecial>
+    $<TARGET_OBJECTS:ngbcollective>)
+  target_compile_definitions(ngboost_static PUBLIC NGB_STATIC)
+  target_link_libraries(ngboost_static PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+  if(APPLE)
+    target_link_libraries(ngboost_static PUBLIC "-framework Accelerate")
+  endif()
+  foreach(t ngboost ngboost_static)
+    target_include_directories(${t} PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+      $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}> PRIVATE src)
+    target_compile_definitions(${t} PRIVATE NGB_VERSION="${NGB_LIB_VERSION}")
+    target_compile_options(${t} PRIVATE ${NGB_FP_FLAGS} -Wall -Wextra)
+  endforeach()
+  install(TARGETS ngboost ngboost_static EXPORT ngboostTargets
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+  install(FILES include/ngboost.h include/ngboost.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  install(EXPORT ngboostTargets NAMESPACE ngboost:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ngboost
+    FILE ngboostTargets.cmake)
+  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/ngboostConfig.cmake
+    "include(CMakeFindDependencyMacro)\nfind_dependency(Threads)\ninclude(\${CMAKE_CURRENT_LIST_DIR}/ngboostTargets.cmake)\n")
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/ngboostConfig.cmake
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ngboost)
+endif()
+
+if(NGB_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(tests/capi)
 endif()
 
 if(NGB_BUILD_PYTHON)

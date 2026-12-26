@@ -1,0 +1,16 @@
+# The library without Python: the C example, and the C++ wrapper against both the
+# shared and the static library.
+enable_language(C)
+find_library(NGB_LIBM m)
+add_executable(quickstart_c ${PROJECT_SOURCE_DIR}/examples/quickstart.c)
+target_link_libraries(quickstart_c PRIVATE ngboost)
+if(NGB_LIBM)
+  target_link_libraries(quickstart_c PRIVATE ${NGB_LIBM})
+endif()
+add_test(NAME quickstart_c COMMAND quickstart_c)
+foreach(kind ngboost ngboost_static)
+  add_executable(test_${kind} test_hpp.cc)
+  target_link_libraries(test_${kind} PRIVATE ${kind})
+  target_compile_options(test_${kind} PRIVATE -Wall -Wextra)
+  add_test(NAME test_${kind} COMMAND test_${kind})
+endforeach()

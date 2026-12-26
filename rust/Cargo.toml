@@ -1,0 +1,19 @@
+[package]
+name = "ngboost"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+description = "Natural gradient boosting for probabilistic prediction (libngboost)"
+license = "Apache-2.0"
+links = "ngboost"
+build = "build.rs"
+publish = false
+
+# No dependencies: build.rs runs CMake itself.
+
+[features]
+# Backends for the device "cuda", "rocm" or "mlx". With one of them the shared
+# library is built and linked; without, everything is linked statically.
+cuda = []
+rocm = []
+mlx = []

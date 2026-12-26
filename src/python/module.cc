@@ -12,8 +12,10 @@
 #include <string>
 #include <vector>
 
+#include "api/estimator.h"
 #include "boost/booster.h"
 #include "boost/native_manifold.h"
+#include "boost/train.h"
 #include "boost/tree_learner.h"
 #include "collective/communicator.h"
 #include "core/device.h"
@@ -666,30 +668,10 @@ NB_MODULE(_core, m) {
           } else if (kind == "hist_tree") {
             if (!train.has_features) throw nb::value_error("native trees need native features");
             if (!hist_context) {
-              hist_context = std::make_shared<ngb::HistContext>();
               const int max_bin = Get<int>(d, "max_bin");  // read before the GIL is released
-              {
-                nb::gil_scoped_release release;
-                ngb::PoolScope pool(c.n_threads);
-                hist_context->binned = &train.features.EnsureBinned(max_bin, c.n_threads, c.comm);
-              }
-              hist_context->comm = c.comm;
-              ngb::DeviceSpec dev = ngb::ParseDevice(GetOr<std::string>(cfg, "device", "cpu"));
-              switch (dev.kind) {
-#if defined(NGB_USE_CUDA) || defined(NGB_USE_HIP)
-                case ngb::DeviceKind::kCuda:
-                case ngb::DeviceKind::kRocm:
-                  hist_context->device = ngb::MakeGpuHistDevice(dev.ordinal, hist_context->binned);
-                  break;
-#endif
-#if defined(NGB_USE_MLX)
-                case ngb::DeviceKind::kMlx:
-                  hist_context->device = ngb::MakeMlxHistDevice(hist_context->binned);
-                  break;
-#endif
-                default:
-                  hist_context->device = ngb::MakeCpuHistDevice(hist_context->binned);
-              }
+              const ngb::DeviceSpec dev = ngb::ParseDevice(GetOr<std::string>(cfg, "device", "cpu"));
+              nb::gil_scoped_release release;
+              hist_context = ngb::MakeHistContext(train.features, max_bin, dev, c.n_threads, c.comm);
             }
             owned.push_back(std::make_unique<ngb::HistTreeLearner>(TreeSpecFromDict(d), hist_context));
             hist_specs.push_back(TreeSpecFromDict(d));
@@ -791,72 +773,26 @@ NB_MODULE(_core, m) {
         const double* vw = val_weight.has_value() ? val_weight->data() : nullptr;
         size_t first = pm.model.iterations.size();
         ngb::FitOutput out;
-        bool on_device = false;
-        intp host_gradient_steps = 0, gpu_repeats = 0;
-        // Everything per-row can stay on the device when the device has a
-        // trainer for this distribution, every tree is a histogram tree and
-        // nothing calls back into Python.
-        const bool device_candidate =
-            hist_context && mkind == "native" && static_cast<intp>(hist_specs.size()) == k &&
-            train_monitor.is_none() && val_monitor.is_none() && train.n > 0 &&
-            (c.minibatch_frac == 1.0 ||
-             (static_cast<intp>(c.minibatch_frac * static_cast<double>(train.n)) >= 1 &&
-              static_cast<intp>(c.minibatch_frac * static_cast<double>(train.n)) <= train.n));
+        ngb::TrainReport report;
+        const ngb::TargetStore store = train_targets.Store();
+        ngb::TrainJob job;
+        job.model = &pm.model;
+        job.config = c;
+        job.manifold = manifold.get();
+        job.kernel = mkind == "native" ? &ks : nullptr;
+        job.targets = &store;
+        job.learners = learners;
+        job.hist = hist_context.get();
+        job.hist_specs = hist_specs;
+        job.train = train_ref;
+        job.weight = w;
+        job.val = val != nullptr ? &val_ref : nullptr;
+        job.val_weight = vw;
+        job.rng = &rng;
+        job.row_rng = row_rng.get();
         {
           nb::gil_scoped_release release;
-          std::unique_ptr<ngb::DeviceTrainer> trainer;
-          if (device_candidate) {
-            ngb::PoolScope pool(c.n_threads);
-            std::vector<double> start(static_cast<size_t>(train.n * k));
-            ngb::PredParam(pm.model, c.learning_rate, train_ref, 0, c.n_threads, start.data());
-            const ngb::TargetStore store = train_targets.Store();
-            ngb::Targets targets;
-            targets.y = store.y;
-            targets.label = store.label;
-            targets.event = store.event;
-            targets.y_dim = store.y_dim;
-            ngb::Manifold* mf = manifold.get();
-            ngb::HostGradient host_gradient = [mf, &train_ref](const intp* rows, intp n_rows, const double* params,
-                                                               bool natural, double* grads) {
-              ngb::RowSet set;
-              set.idx = rows;
-              set.n = n_rows;
-              mf->Grad(train_ref, set, params, natural, grads);
-            };
-            ngb::HostScoreSum host_score = [mf, &train_ref, w](const intp* rows, intp n_rows, const double* params) {
-              ngb::RowSet set;
-              set.idx = rows;
-              set.n = n_rows;
-              std::vector<double> wb;
-              if (w != nullptr && rows != nullptr) {
-                wb.resize(static_cast<size_t>(n_rows));
-                for (intp i = 0; i < n_rows; i++) wb[static_cast<size_t>(i)] = w[rows[i]];
-              }
-              double num = 0.0, den = 0.0;
-              mf->ScoreSums(train_ref, set, params, wb.empty() ? w : wb.data(), &num, &den);
-              return num;
-            };
-            trainer = hist_context->device->NewTrainer(ks, train.n, targets, w, start.data(),
-                                                       std::move(host_gradient), std::move(host_score));
-          }
-          if (c.comm != nullptr) {
-            // The two loops exchange different messages, so the workers of a
-            // group use the device loop only if every one of them can.
-            double cannot = trainer ? 0.0 : 1.0;
-            c.comm->MaxF64(&cannot, 1);
-            if (cannot != 0.0) trainer.reset();
-          }
-          if (trainer) {
-            on_device = true;
-            out = ngb::FitLoopOnDevice(&pm.model, c, hist_context.get(), trainer.get(), hist_specs, train_ref, w,
-                                       manifold.get(), val != nullptr ? &val_ref : nullptr, vw, &rng, hooks,
-                                       row_rng.get());
-            host_gradient_steps = trainer->host_gradient_steps();
-            gpu_repeats = trainer->gpu_repeats();
-          } else {
-            out = ngb::FitLoop(&pm.model, c, manifold.get(), learners, train_ref, w,
-                               val != nullptr ? &val_ref : nullptr, vw, &rng, hooks, row_rng.get());
-          }
+          out = ngb::Train(job, hooks, &report);
           comm.reset();  // leave the session cleanly before returning to Python
         }
         nb::dict r;
@@ -868,9 +804,9 @@ NB_MODULE(_core, m) {
         r["has_best"] = out.has_best;
         r["best_val_loss_itr"] = out.best_val_loss_itr;
         r["first_new_iteration"] = first;
-        r["on_device"] = on_device;
-        r["host_gradient_steps"] = host_gradient_steps;
-        r["gpu_repeats"] = gpu_repeats;
+        r["on_device"] = report.on_device;
+        r["host_gradient_steps"] = report.host_gradient_steps;
+        r["gpu_repeats"] = report.gpu_repeats;
         nb::dict timing;
         timing["setup"] = out.t_setup;
         timing["loss"] = out.t_loss;
@@ -886,6 +822,44 @@ NB_MODULE(_core, m) {
       "model"_a, "config"_a, "manifold"_a, "learners"_a, "train"_a, "sample_weight"_a.none(),
       "val"_a.none(), "val_weight"_a.none(), "rng_key"_a, "rng_pos"_a, "bridge"_a.none(), "hooks"_a);
 
+  // A model of native trees in libngboost's file format (include/ngboost.h).
+  m.def("library_bytes", [](const PyModel& pm, nb::dict dist, nb::dict options, double learning_rate, intp n_features,
+                            intp y_dim, std::optional<intp> best_iteration, std::vector<double> train_loss,
+                            std::vector<double> val_loss, nb::tuple rng_state) {
+    ngb::api::Options o;
+    for (auto [k, v] : options) o.Set(nb::cast<std::string>(k), nb::cast<std::string>(v));
+    auto e = ngb::api::NewEstimator(o, nullptr, nullptr);
+    e->dist.name = Get<std::string>(dist, "name");
+    e->dist.score = Get<std::string>(dist, "score");
+    e->dist.size = Get<intp>(dist, "size");
+    e->dist.fixed_df = Get<double>(dist, "fixed_df");
+    e->dist.max_df = Get<double>(dist, "max_df");
+    e->learning_rate = learning_rate;
+    e->n_features = n_features;
+    e->y_dim = y_dim;
+    e->has_best = best_iteration.has_value();
+    e->best_iteration = best_iteration.value_or(-1);
+    e->train_loss = std::move(train_loss);
+    e->val_loss = std::move(val_loss);
+    ngb::LegacyRandom rng;
+    LoadRandom(rng_state, &rng);
+    e->rng = rng.bits;
+    e->model.init_params = pm.model.init_params;
+    for (const ngb::IterationRecord& it : pm.model.iterations) {
+      ngb::IterationRecord copy;
+      copy.col_idx = it.col_idx;
+      copy.seeds = it.seeds;
+      copy.scale = it.scale;
+      copy.scale_is_int = it.scale_is_int;
+      for (const auto& l : it.learners) {
+        if (l->tree() == nullptr) throw nb::value_error("only models made of regression trees can be exported");
+        copy.learners.push_back(std::make_unique<ngb::FittedTree>(ngb::Tree(*l->tree())));
+      }
+      e->model.iterations.push_back(std::move(copy));
+    }
+    const std::string bytes = e->Save();
+    return nb::bytes(bytes.data(), bytes.size());
+  });
   // Dist.fit(Y): (params, whether they are the reference's bits, reached without
   // a floating-point error).
   m.def("fit_marginal", [](const std::string& dist, bool censored, intp size, double param, double start_df,

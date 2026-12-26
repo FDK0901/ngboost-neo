@@ -43,11 +43,16 @@ class DistKernel {
   // True when the metric is the average over sampled gradients: Metric() cannot
   // be called then, and Sample() supplies the draws.
   virtual bool monte_carlo() const { return false; }
+  // Values per row that Sample() writes.
+  virtual intp sample_dim() const { return 1; }
   // One draw per row, in the order of the reference's sample(). False when NumPy
   // would refuse the parameters (the stream is then in an undefined position).
   virtual bool Sample(const double* /*params*/, intp /*n*/, LegacyRandom* /*rng*/, double* /*out*/) const {
     return false;
   }
+  // True when the kernel must be called from one thread at a time, with all rows
+  // at once (kernels that call back into the user's code).
+  virtual bool serial() const { return false; }
   // Whether the kernel calls the bound BLAS (see lapack::ParallelCallsScale).
   virtual bool uses_blas() const { return false; }
 };

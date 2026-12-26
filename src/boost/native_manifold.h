@@ -88,6 +88,7 @@ class NativeManifold final : public Manifold {
   // OpenBLAS serialises concurrent small calls: kernels that make them run on
   // one thread there.
   int KernelThreads() const {
+    if (kernel_->serial()) return 1;
     return kernel_->uses_blas() && !lapack::ParallelCallsScale() ? 1 : n_threads_;
   }
 

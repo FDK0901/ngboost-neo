@@ -24,6 +24,12 @@ double erf(double x);
 double expm1(double x);          // scipy.special.expm1 (cephes, not libm)
 double poch(double a, double m);  // scipy.special.poch
 double erfc(double x);
+// Used by the distribution functions of libngboost only.
+double ndtri(double p);
+double igam(double a, double x);               // regularised lower incomplete gamma
+double igami(double a, double p);              // its inverse in x
+double incbet(double a, double b, double x);   // regularised incomplete beta
+double incbi(double a, double b, double p);    // its inverse in x
 
 }  // namespace special
 }  // namespace ngb

@@ -31,3 +31,7 @@ __pycache__/
 
 # third-party papers and slides kept locally for reference (not ours to redistribute)
 docs/*.pdf
+
+# Rust
+target/
+Cargo.lock

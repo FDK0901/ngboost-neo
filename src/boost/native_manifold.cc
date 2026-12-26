@@ -61,13 +61,14 @@ void NaturalGradient(const double* metric, double* grad, intp n, intp k, int n_t
 bool MonteCarloMetric(const DistKernel& kernel, const double* params, intp n, LegacyRandom* rng, int n_threads,
                       bool exact, double* out) {
   constexpr intp kSamples = 100;
-  const intp k = kernel.n_params(), kk = k * k;
+  const intp k = kernel.n_params(), kk = k * k, dim = kernel.sample_dim();
   std::fill(out, out + n * kk, -0.0);
   std::atomic<bool> ok{true};
   // adds the draws y (one per row) of the rows [b, e)
   auto accumulate = [&](const double* y, intp b, intp e, double* grad) {
     Targets t;
     t.y = y;
+    t.y_dim = dim;
     kernel.DScore(params + b * k, t, e - b, grad);
     for (intp i = b; i < e; i++) {
       const double* g = grad + (i - b) * k;
@@ -78,22 +79,22 @@ bool MonteCarloMetric(const DistKernel& kernel, const double* params, intp n, Le
   };
   if (exact) {
     // as many draws at a time as fit in 32 MB
-    const intp batch = std::max<intp>(1, std::min<intp>(kSamples, (intp{4} << 20) / std::max<intp>(1, n)));
-    std::vector<double> y(static_cast<size_t>(batch * n));
+    const intp batch = std::max<intp>(1, std::min<intp>(kSamples, (intp{4} << 20) / std::max<intp>(1, n * dim)));
+    std::vector<double> y(static_cast<size_t>(batch * n * dim));
     for (intp s = 0; s < kSamples; s += batch) {
       const intp m = std::min(batch, kSamples - s);
       for (intp q = 0; q < m; q++)
-        if (!kernel.Sample(params, n, rng, y.data() + q * n)) return false;
+        if (!kernel.Sample(params, n, rng, y.data() + q * n * dim)) return false;
       ParallelFor(n, n_threads, 256, [&](intp b, intp e) {
         std::vector<double> grad(static_cast<size_t>((e - b) * k));
-        for (intp q = 0; q < m; q++) accumulate(y.data() + q * n + b, b, e, grad.data());
+        for (intp q = 0; q < m; q++) accumulate(y.data() + (q * n + b) * dim, b, e, grad.data());
       });
     }
   } else {
     constexpr intp kBlock = 1024;
     const std::uint32_t seed = rng->bits.NextU32();
     ParallelFor((n + kBlock - 1) / kBlock, n_threads, 1, [&](intp first, intp last) {
-      std::vector<double> y(kBlock), grad(static_cast<size_t>(kBlock * k));
+      std::vector<double> y(static_cast<size_t>(kBlock * dim)), grad(static_cast<size_t>(kBlock * k));
       for (intp block = first; block < last; block++) {
         const intp b = block * kBlock, e = std::min(n, b + kBlock);
         LegacyRandom own(seed + static_cast<std::uint32_t>(block));
@@ -213,7 +214,7 @@ void NativeManifold::Grad(const DataRef& data, const RowSet& rows, const double*
   const intp n = rows.n, k = kernel_->n_params();
   if (natural && !exact_) {
     std::atomic<bool> closed{true};
-    Rows(n, n_threads_, [&](intp b, intp e) {
+    Rows(n, KernelThreads(), [&](intp b, intp e) {
       if (closed && !kernel_->Natural(params + b * k, Slice(g.t, b), e - b, out + b * k)) closed = false;
     });
     if (closed) return;
@@ -229,7 +230,7 @@ void NativeManifold::Grad(const DataRef& data, const RowSet& rows, const double*
     LegacyRandom rng;
     random_.load(&rng);
     // a single row is refused: the reference's sample() squeezes it to a scalar
-    if ((exact_ && n < 2) || !MonteCarloMetric(*kernel_, params, n, &rng, n_threads_, exact_, metric.data())) {
+    if ((random_.fallback && exact_ && n < 2) || !MonteCarloMetric(*kernel_, params, n, &rng, KernelThreads(), exact_ || kernel_->serial(), metric.data())) {
       if (!random_.fallback) throw std::invalid_argument("the distribution cannot be sampled at these parameters");
       random_.fallback(data, rows, params, natural, out);
       return;

@@ -2,6 +2,11 @@
 
 #include <xsf/beta.h>
 #include <xsf/digamma.h>
+#include <xsf/cephes/igam.h>
+#include <xsf/cephes/igami.h>
+#include <xsf/cephes/incbet.h>
+#include <xsf/cephes/incbi.h>
+#include <xsf/cephes/ndtri.h>
 #include <xsf/cephes/poch.h>
 #include <xsf/erf.h>
 #include <xsf/exp.h>
@@ -32,6 +37,11 @@ double erf(double x) { return xsf::erf(x); }
 double expm1(double x) { return xsf::expm1(x); }
 double poch(double a, double m) { return xsf::cephes::poch(a, m); }
 double erfc(double x) { return xsf::erfc(x); }
+double ndtri(double p) { return xsf::cephes::ndtri(p); }
+double igam(double a, double x) { return xsf::cephes::igam(a, x); }
+double igami(double a, double p) { return xsf::cephes::igami(a, p); }
+double incbet(double a, double b, double x) { return xsf::cephes::incbet(a, b, x); }
+double incbi(double a, double b, double p) { return xsf::cephes::incbi(a, b, p); }
 
 }  // namespace special
 }  // namespace ngb

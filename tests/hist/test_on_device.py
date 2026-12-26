@@ -272,3 +272,18 @@ def test_what_stays_on_the_host(device):
     m = ngboost_neo.NGBRegressor(Dist=ND.MultivariateNormal(17), **dict(base, n_estimators=1)).fit(X[:200], Y17)
     assert m._state().report["on_device"] is False
     assert m._state().report["device"].startswith(device.split(":")[0])
+
+
+@pytest.mark.parametrize("dist,kind", [("NegativeBinomial", "count"), ("BetaBinomialEstN", "count"), ("BetaBinomial", "binary"),
+                                       ("LogitNormal", "unit")])
+def test_sampled_metrics_use_the_device_for_trees(device, dist, kind):
+    """Their gradients are sampled on the host; the trees are grown on the device."""
+    _require(device)
+    X, y = _data(kind)
+    out = []
+    for d in (device, "cpu"):
+        np.random.seed(3)
+        out.append(ngboost_neo.NGBRegressor(Dist=getattr(ND, dist), n_estimators=8, verbose=False, random_state=0, device=d,
+                                            tree_method="hist").fit(X, y))
+    assert out[0]._state().report["distribution"] and not out[0]._state().report["on_device"]
+    assert_same_model(out[0], out[1], X)
