@@ -55,6 +55,16 @@ class MonteCarloKernel : public DistKernel {
  protected:
   virtual double ScoreRow(const double* p, double y) const = 0;
   virtual void DScoreRow(const double* p, double y, double* out) const = 0;
+  // ExpectedMetric for a row form of dist/rows.h
+  template <class Row>
+  bool Expected(const Row& row, const double* p, intp n, double* out) const {
+    bool ok = true;
+    for (intp i = 0; i < n; i++) {
+      row.Metric(p + i * k_, out + i * k_ * k_);
+      ok = ok && out[i * k_ * k_] != 0.0;  // zeros: not computed
+    }
+    return ok;
+  }
   intp k_;
 };
 
@@ -63,6 +73,10 @@ class BetaBinomialKernel final : public MonteCarloKernel {
  public:
   // n = 0: estimated
   explicit BetaBinomialKernel(intp n) : MonteCarloKernel(n == 0 ? 3 : 2), n_(n) {}
+  bool ExpectedMetric(const double* p, intp n, double* out) const override {
+    if (n_ > rows::kMaxMetricTerms) return false;
+    return Expected(rows::BetaBinomialLog<HostMath>(static_cast<int>(n_)), p, n, out);
+  }
   bool Sample(const double* p, intp n, LegacyRandom* rng, double* out) const override {
     // all success probabilities first, then all counts
     for (intp i = 0; i < n; i++) {
@@ -105,6 +119,9 @@ class BetaBinomialKernel final : public MonteCarloKernel {
 class NegativeBinomialKernel final : public MonteCarloKernel {
  public:
   NegativeBinomialKernel() : MonteCarloKernel(2) {}
+  bool ExpectedMetric(const double* p, intp n, double* out) const override {
+    return Expected(rows::NegativeBinomialLog<HostMath>(), p, n, out);
+  }
   bool Sample(const double* p, intp n, LegacyRandom* rng, double* out) const override {
     // the frozen distribution refuses the whole array if one row is invalid
     for (intp i = 0; i < n; i++) {
@@ -137,6 +154,9 @@ class NegativeBinomialKernel final : public MonteCarloKernel {
 class LogitNormalKernel final : public MonteCarloKernel {
  public:
   LogitNormalKernel() : MonteCarloKernel(2) {}
+  bool ExpectedMetric(const double* p, intp n, double* out) const override {
+    return Expected(rows::LogitNormalLog<HostMath>(), p, n, out);
+  }
   bool Sample(const double* p, intp n, LegacyRandom* rng, double* out) const override {
     for (intp i = 0; i < n; i++)
       if (!(Stored(p[i * 2 + 1]) >= 0.0)) return false;

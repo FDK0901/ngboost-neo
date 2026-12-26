@@ -119,8 +119,36 @@ to 1e-4). A fit on a given device is reproducible bit for bit.
 ## Distributed
 
 `bench/scale_worker.py`, Normal / LogScore, 20 iterations, seconds in the
-boosting loop. Each test machine has one GPU, so there is no measurement of
-several equal GPUs; `bench/multi_gpu.sh` makes it on a machine that has them.
+boosting loop.
+
+### Four equal GPUs
+
+One cloud machine with four Tesla T4 (16 GB each) and 16 CPU threads (Xeon at
+2.3 GHz), CUDA 12.9, 2026-12-27. One worker per GPU.
+
+`bench/multi_gpu.sh`, Python workers, trees of depth 3, 8,000,000 x 50:
+
+| GPUs | 1 | 2 | 4 |
+|---|---|---|---|
+| seconds in the boosting loop | 9.07 | 4.80 | 2.73 |
+
+The command-line program of libngboost, trees of depth 6, 30 iterations, seconds
+in the fit (each worker with 4 CPU threads):
+
+| | 1 GPU | 2 GPUs | 4 GPUs |
+|---|---|---|---|
+| the same 8,000,000 x 50 rows | 29.6 | 17.7 | 13.2 |
+| 4,000,000 x 50 rows on every GPU | 16.5 | 17.7 | 20.1 |
+
+- Four GPUs with 500,000 rows each build the model one GPU builds from the
+  2,000,000 rows: the predicted parameters are equal to the last bit.
+- With deeper trees more of an iteration is spent on the host, finding splits
+  in the histograms of 63 nodes on 4 threads, and that part does not shrink.
+- One T4 against the machine's 16 CPU threads, 10,000,000 x 100, 20 iterations:
+  37.3 s against 119.0 s.
+- `tests/hist --device cuda` passes on these GPUs (117 tests).
+
+### Two unequal GPUs
 
 What the collective layer costs: two workers sharing one GTX 1650 Super on
 4,000,000 x 10 take 2.54 s, one worker 2.37 s (7 % more for the same work).

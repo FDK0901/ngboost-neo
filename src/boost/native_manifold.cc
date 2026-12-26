@@ -225,6 +225,18 @@ void NativeManifold::Grad(const DataRef& data, const RowSet& rows, const double*
   });
   if (!natural) return;
   std::vector<double> metric(static_cast<size_t>(n * k * k));
+  if (kernel_->monte_carlo() && !exact_) {
+    // Where bits do not have to be the reference's: the metric the samples
+    // estimate, exactly, if the kernel can compute it for all these rows.
+    std::atomic<bool> computed{true};
+    Rows(n, KernelThreads(), [&](intp b, intp e) {
+      if (computed && !kernel_->ExpectedMetric(params + b * k, e - b, metric.data() + b * k * k)) computed = false;
+    });
+    if (computed) {
+      NaturalGradient(metric.data(), out, n, k, n_threads_, false);
+      return;
+    }
+  }
   if (kernel_->monte_carlo()) {
     if (!random_.load) throw std::logic_error("no random stream for the sampled metric");
     LegacyRandom rng;

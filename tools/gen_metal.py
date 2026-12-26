@@ -79,7 +79,9 @@ def without(s, start):
     return s[:a] + s[s.index("\n};\n", a) + 4 :]
 
 
-for name in ("struct CategoricalLog {", "struct MvnLog {", "struct HasNatural<CategoricalLog", "struct HasNatural<MvnLog", "struct TargetWidth<MvnLog"):
+# (and the two metrics that are sums over counts: thousands of terms in pairs of float32)
+for name in ("struct CategoricalLog {", "struct MvnLog {", "struct HasNatural<CategoricalLog", "struct HasNatural<MvnLog", "struct TargetWidth<MvnLog",
+             "struct BetaBinomialLog {", "struct NegativeBinomialLog {"):
     rows = without(rows, name)
 text = "\n".join(
     [

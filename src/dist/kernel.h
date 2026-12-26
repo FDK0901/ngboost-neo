@@ -43,6 +43,9 @@ class DistKernel {
   // True when the metric is the average over sampled gradients: Metric() cannot
   // be called then, and Sample() supplies the draws.
   virtual bool monte_carlo() const { return false; }
+  // The metric those samples estimate, computed exactly (dist/rows.h). False if
+  // it was not, for some row.
+  virtual bool ExpectedMetric(const double* /*params*/, intp /*n*/, double* /*out*/) const { return false; }
   // Values per row that Sample() writes.
   virtual intp sample_dim() const { return 1; }
   // One draw per row, in the order of the reference's sample(). False when NumPy

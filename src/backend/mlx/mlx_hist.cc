@@ -259,6 +259,13 @@ template <class M>
 std::string RowSource(const rows::BetaBernoulliLog<M>&) {
   return "ngb::rows::BetaBernoulliLog<ngb::DevMath> row;";
 }
+template <class M>
+std::string RowSource(const rows::LogitNormalLog<M>&) { return "ngb::rows::LogitNormalLog<ngb::DevMath> row;"; }
+// These two are not translated to Metal (NewTrainer leaves them to the host).
+template <class M>
+std::string RowSource(const rows::BetaBinomialLog<M>&) { return ""; }
+template <class M>
+std::string RowSource(const rows::NegativeBinomialLog<M>&) { return ""; }
 // These two have kernels of their own.
 template <class M, int N>
 std::string RowSource(const rows::CategoricalLog<M, N>&) { return ""; }
@@ -1123,13 +1130,15 @@ std::unique_ptr<DeviceTrainer> MlxHistDevice::NewTrainer(const KernelSpec& spec,
                                                          const double* w, const double* params,
                                                          HostGradient host_gradient, HostScoreSum host_score) {
   if (n <= 0 || n != n_total_ || targets.y_dim != (spec.dist == "MVN" ? spec.size : 1)) return nullptr;
+  // metrics that are sums over thousands of counts stay on the host (tools/gen_metal.py)
+  if (spec.dist == "BetaBinomial" || spec.dist == "BetaBinomialEstN" || spec.dist == "NegativeBinomial") return nullptr;
   RowInfo info;
   if (!rows::VisitRow<DevMath>(spec, Describe{&info})) return nullptr;
   if (spec.dist == "Categorical") info.kind = RowInfo::kCategorical;
   if (spec.dist == "MVN") info.kind = RowInfo::kMvn;
   info.y_dim = static_cast<int>(targets.y_dim);
   info.size = std::max<int>(1, static_cast<int>(spec.size));
-  info.guarded = spec.dist == "Beta" || spec.dist == "BetaBernoulli";
+  info.guarded = spec.dist == "Beta" || spec.dist == "BetaBernoulli" || spec.dist == "LogitNormal";
   // the largest array (two floats per row and parameter) has to be indexable
   if (static_cast<std::uint64_t>(n) * static_cast<std::uint64_t>(info.k) * 2 >= (1ull << 31)) return nullptr;
   if (targets.y != nullptr)

@@ -276,16 +276,21 @@ def test_what_stays_on_the_host(device):
 
 @pytest.mark.parametrize("dist,kind", [("NegativeBinomial", "count"), ("BetaBinomialEstN", "count"), ("BetaBinomial", "binary"),
                                        ("LogitNormal", "unit")])
-def test_sampled_metrics_use_the_device_for_trees(device, dist, kind):
-    """Their gradients are sampled on the host; the trees are grown on the device."""
+def test_sampled_metric_distributions(device, dist, kind):
+    """In histogram mode the metric of these is the mean that the reference
+    estimates from samples, taken exactly (src/dist/rows.h), so a GPU computes it
+    too. With MLX the two that are sums over counts stay on the host."""
     _require(device)
     X, y = _data(kind)[:2]
     out = []
     for d in (device, "cpu"):
-        np.random.seed(3)
+        np.random.seed(len(out))  # no samples are drawn: the seed must not matter
         out.append(ngboost_neo.NGBRegressor(Dist=getattr(ND, dist), n_estimators=8, verbose=False, random_state=0, device=d,
                                             tree_method="hist").fit(X, y))
-    assert out[0]._state().report["distribution"] and not out[0]._state().report["on_device"]
-    # scored by the same code and grown from the same integers: equal, not close
-    assert out[0].scalings == out[1].scalings
-    assert out[0].pred_param(X).tobytes() == out[1].pred_param(X).tobytes()
+    dev, cpu = out
+    assert dev._state().report["distribution"]
+    if device.startswith("mlx") and dist != "LogitNormal":
+        assert not dev._state().report["on_device"]
+        assert dev.scalings == cpu.scalings and dev.pred_param(X).tobytes() == cpu.pred_param(X).tobytes()
+    else:
+        assert_same_model(dev, cpu, X, rtol=1e-6)

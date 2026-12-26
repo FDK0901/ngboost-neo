@@ -48,7 +48,9 @@ and on Linux aarch64 (a Neoverse N1 cloud machine):
 BetaBinomial, BetaBinomialEstN, LogitNormal and NegativeBinomial estimate their
 metric by Monte Carlo from NumPy's *global* random state. The port makes the
 same draws in the same order and leaves the state where the reference leaves
-it, so call `np.random.seed` for a reproducible fit, as there.
+it, so call `np.random.seed` for a reproducible fit, as there. `tree_method="hist"`
+does not sample: it takes the mean that the samples estimate exactly, on the
+CPU and on a GPU, so such fits need no seed.
 
 See [docs/parity.md](docs/parity.md) for how this is achieved and what it
 depends on.
@@ -65,12 +67,14 @@ depends on.
   gradients (with the per-row solve or closed form of the natural gradient), the histograms,
   the line search and the update. The host picks the splits from the histograms
   and adds up per-chunk sums. This holds for every distribution listed above
-  except the four with a sampled metric, whose gradients the CPU computes
   (up to 100 classes, and MultivariateNormal up to 16 dimensions),
   for both scores, for censored survival data, with row and column subsampling,
   and for distributed workers. The formulas are one source file
   (`src/dist/rows.h`) compiled for the CPU and the GPU and translated to Metal.
   `model._state().report["on_device"]` says whether a fit ran this way.
+- With MLX three of them (BetaBinomial, BetaBinomialEstN, NegativeBinomial) are
+  scored by the CPU, since their metric is a sum over hundreds of counts; the
+  trees are grown on the GPU.
 - Metal has no float64, so on MLX numbers are pairs of float32 (48 bits). Steps
   whose values leave float32's range are computed by the CPU. Every score and
   gradient is computed twice and compared (docs/benchmarks.md says why).

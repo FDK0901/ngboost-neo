@@ -87,6 +87,29 @@ rounding. For Metal, `tools/gen_metal.py` translates the same file to pairs of
 float32. So the exact mode and the GPU cannot drift apart in their formulas;
 `tests/hist/test_on_device.py` compares the two for every pair.
 
+## The four sampled metrics, without samples
+
+BetaBinomial, BetaBinomialEstN, LogitNormal and NegativeBinomial have no closed
+form for their metric in the reference, which averages the outer products of
+100 sampled gradients. The exact mode does the same, draw for draw. Histogram
+mode takes the mean those samples estimate (`src/dist/rows.h`):
+
+- LogitNormal: on the logit scale the target is normal, so the metric is the
+  normal distribution's, `diag(1 / sigma^2, 2)`.
+- The others: the sum over the counts, weighted with the distribution the class
+  samples from. Single counts are summed near the ends of their range, wider
+  blocks (by a two-point Gauss rule) where the summand is smooth, so a few
+  hundred terms serve any parameters, from a Poisson-like negative binomial to
+  one whose tail runs over tens of thousands of counts. Against the sum over
+  every count the result agrees to about 1e-5, and against 20,000 samples of the
+  Python class within their standard error
+  (`tests/parity/test_monte_carlo.py`).
+
+So a histogram fit of these distributions draws no random numbers, is the same
+on any number of threads and on every device, and usually reaches a slightly
+better loss than a sampled one. It costs 1 to 30 microseconds a row on a CPU
+core, about what 100 samples cost.
+
 ## The tree options in histogram mode
 
 `splitter`, `max_features`, `max_leaf_nodes`, `ccp_alpha` and `monotonic_cst`

@@ -911,6 +911,230 @@ struct BetaBernoulliLog {
 };
 
 // =============================================================================
+// The distributions whose metric the reference estimates from 100 samples:
+// ngboost/distns/logitnormal.py, betabinomial.py and negative_binomial.py. The
+// metric here is what those samples estimate, the mean of the outer product of
+// the gradient over the distribution the reference draws from, taken exactly: a
+// closed form for LogitNormal, a sum over the counts for the others. It serves
+// where bits do not have to match (histogram mode, and with it every GPU). The
+// exact mode draws the samples, as the reference does (dist/monte_carlo.cc).
+//
+// A metric of zeros means "not computed here" (parameters beyond what the sums
+// can take): whoever asked gets it another way.
+// =============================================================================
+
+// The parameter as the classes keep it for sampling: exp(clip(internal, -150, 700)).
+template <class M>
+NGB_HD inline double SampledParam(double internal) {
+  return M::Exp(NpClip(internal, -150.0, 700.0));
+}
+// log(gamma(x)) as the generated code computes it for x >= 1: gamma overflows above 171.62.
+template <class M>
+NGB_HD inline double LogOfGamma(double x) {
+  return x > 171.6243769563027 ? kInf : M::gammaln(x);
+}
+enum { kMaxMetricTerms = 8192 };
+
+// The sums over counts are taken in blocks: single counts where the weights can
+// change fast (the first 32 from an end of the range of counts), wider blocks,
+// each represented by its middle, where the summand is smooth: at most a 32nd
+// of the distance to that end and a quarter of `smooth`, the scale over which the
+// weights change elsewhere. A few hundred blocks then cover any range. A block
+// of more than one count is summed as the integral over it, by the two-point
+// Gauss rule: MetricNodes gives the two places (the same one twice for a single
+// count) and each has half the block's width as its weight.
+NGB_HD inline double MetricBlock(double from_end, double smooth) {
+  double h = floor(from_end / 32.0);
+  const double cap = floor(smooth / 4.0);
+  if (h > cap) h = cap;
+  return h < 1.0 ? 1.0 : h;
+}
+NGB_HD inline double MetricNode(double first, double h, int which) {
+  const double middle = first + (h - 1) / 2;
+  if (h == 1.0) return middle;
+  return middle + (which == 0 ? -1.0 : 1.0) * h * 0.28867513459481287;  // h / (2 sqrt(3))
+}
+
+// ---- LogitNormal: params = (mu, log sigma), y in (0, 1) -------------------------
+template <class M>
+struct LogitNormalLog {
+  enum { kMaxK = 2 };
+  NGB_HD int n_params() const { return 2; }
+  NGB_HD double Score(const double* p, const RowT& t) const {
+    const double mu = p[0], s = LogParam<M>(p[1]), y = t.y;
+    const double d = -mu + M::Log(y / (1 - y));
+    return FiniteScore(M::Log(y) + M::Log(s) + M::Log(1 - y) + 0.5 * M::Log(2 * kPi) + 0.5 * (d * d) / (s * s));
+  }
+  NGB_HD void DScore(const double* p, const RowT& t, double* out) const {
+    const double mu = p[0], s = LogParam<M>(p[1]), y = t.y;
+    const double d = -mu + M::Log(y / (1 - y));
+    out[0] = FiniteGrad(0.5 * (2 * mu - 2 * M::Log(y / (1 - y))) / (s * s));
+    out[1] = FiniteGrad(s * (1.0 / s - (d * d) / M::Pow(s, 3.0)));
+  }
+  // logit(y) = mu + sigma z with z standard normal: the gradient is (-z / sigma, 1 - z^2).
+  NGB_HD void Metric(const double* p, double* m) const {
+    const double s = LogParam<M>(p[1]);
+    m[0] = FiniteMetric(1 / (s * s)) + 1e-8;
+    m[1] = 0.0;
+    m[2] = 0.0;
+    m[3] = 2.0 + 1e-8;
+  }
+};
+
+// ---- BetaBinomial: params = (log alpha, log beta) and, if the number of trials
+// is estimated (trials == 0), log n ---------------------------------------------
+template <class M>
+struct BetaBinomialLog {
+  enum { kMaxK = 3 };
+  NGB_HD explicit BetaBinomialLog(int trials) : trials_(trials) {}
+  NGB_HD int n_params() const { return trials_ == 0 ? 3 : 2; }
+  NGB_HD double Trials(const double* p) const { return trials_ == 0 ? LogParam<M>(p[2]) : static_cast<double>(trials_); }
+  NGB_HD double Score(const double* p, const RowT& t) const {
+    const double a = LogParam<M>(p[0]), b = LogParam<M>(p[1]), n = Trials(p), y = t.y;
+    return FiniteScore(LogOfGamma<M>(y + 1) - LogOfGamma<M>(n + 1) + M::gammaln(b) + M::gammaln(a) - M::gammaln(y + a) -
+                       M::gammaln(b + a) + M::gammaln(-y + n + 1) - M::gammaln(-y + n + b) + M::gammaln(n + b + a));
+  }
+  // The gradient at the count y, given the digammas that depend on y.
+  NGB_HD void Gradient(double a, double b, double n, double psi_a, double psi_b, double psi_ab, double psi_nab,
+                       double psi_n1, double psi_ya, double psi_nyb, double psi_ny1, double* g) const {
+    g[0] = FiniteGrad(a * (psi_a - psi_ya - psi_ab + psi_nab));
+    g[1] = FiniteGrad(b * (psi_b - psi_ab - psi_nyb + psi_nab));
+    if (trials_ == 0) g[2] = FiniteGrad(n * (-psi_n1 + psi_ny1 - psi_nyb + psi_nab));
+  }
+  NGB_HD void DScore(const double* p, const RowT& t, double* out) const {
+    const double a = LogParam<M>(p[0]), b = LogParam<M>(p[1]), n = Trials(p), y = t.y;
+    Gradient(a, b, n, M::digamma(a), M::digamma(b), M::digamma(b + a), M::digamma(n + b + a), M::digamma(n + 1),
+             M::digamma(y + a), M::digamma(-y + n + b), M::digamma(-y + n + 1), out);
+  }
+  // The counts 0 ... c have the weights of BetaBinomial(c, alpha, beta), with the
+  // values the class samples with:
+  //   log w(y) = -lgamma(y + 1) - lgamma(c - y + 1) + lgamma(y + alpha) + lgamma(c - y + beta) + const.
+  NGB_HD void Metric(const double* p, double* m) const {
+    const int k = n_params();
+    for (int q = 0; q < k * k; q++) m[q] = 0.0;
+    const double a = LogParam<M>(p[0]), b = LogParam<M>(p[1]), n = Trials(p);
+    const double sa = SampledParam<M>(p[0]), sb = SampledParam<M>(p[1]);
+    double c = trials_ == 0 ? floor(SampledParam<M>(p[2])) : static_cast<double>(trials_);
+    if (c < 1) c = 1;
+    if (!(c < 4e15) || !(sa > 0) || !(sb > 0) || !IsFinite(sa + sb)) return;
+    const double psi_a = M::digamma(a), psi_b = M::digamma(b), psi_ab = M::digamma(b + a);
+    const double psi_nab = M::digamma(n + b + a), psi_n1 = M::digamma(n + 1);
+    // where the weight is: 40 standard deviations around the mean
+    const double mean = c * sa / (sa + sb);
+    const double sigma = sqrt(c * sa * sb * (sa + sb + c) / ((sa + sb) * (sa + sb) * (sa + sb + 1)));
+    double lo = floor(mean - 40 * sigma), hi = ceil(mean + 40 * sigma);
+    if (!(lo > 0)) lo = 0;
+    if (!(hi < c)) hi = c;
+    double at = floor(mean + 0.5);  // the weights are taken relative to this count
+    if (at > c) at = c;
+    const double log_at = -M::gammaln(at + 1) - M::gammaln(c - at + 1) + M::gammaln(at + sa) + M::gammaln(c - at + sb);
+    double total = 0.0, g[3];
+    int blocks = 0;
+    for (double first = lo; first <= hi;) {
+      if (++blocks > kMaxMetricTerms) {
+        for (int q = 0; q < k * k; q++) m[q] = 0.0;
+        return;
+      }
+      double h = MetricBlock(first < c - first ? first : c - first, sigma);
+      if (first + h - 1 > hi) h = hi - first + 1;
+      for (int node = 0; node < (h == 1.0 ? 1 : 2); node++) {
+        const double y = MetricNode(first, h, node);
+        const double w = (h == 1.0 ? 1.0 : h / 2) * M::Exp(-M::gammaln(y + 1) - M::gammaln(c - y + 1) + M::gammaln(y + sa) +
+                                                         M::gammaln(c - y + sb) - log_at);
+        Gradient(a, b, n, psi_a, psi_b, psi_ab, psi_nab, psi_n1, M::digamma(y + a), M::digamma(-y + n + b),
+                 M::digamma(-y + n + 1), g);
+        for (int r = 0; r < k; r++)
+          for (int q = 0; q < k; q++) m[r * k + q] += w * g[r] * g[q];
+        total += w;
+      }
+      first += h;
+    }
+    if (!(total > 0) || !IsFinite(total)) {
+      for (int q = 0; q < k * k; q++) m[q] = 0.0;
+      return;
+    }
+    for (int q = 0; q < k * k; q++) m[q] = FiniteMetric(m[q] / total);
+    for (int r = 0; r < k; r++) m[r * k + r] += 1e-8;
+  }
+  int trials_;
+};
+
+// ---- NegativeBinomial: params = (log mu, log n) ---------------------------------
+template <class M>
+struct NegativeBinomialLog {
+  enum { kMaxK = 2 };
+  NGB_HD int n_params() const { return 2; }
+  NGB_HD double Score(const double* p, const RowT& t) const {
+    const double mu = LogParam<M>(p[0]), n = LogParam<M>(p[1]), y = t.y;
+    return FiniteScore(-y * M::Log(mu / (n + mu)) - n * M::Log(n / (n + mu)) + LogOfGamma<M>(y + 1) + M::gammaln(n) -
+                       M::gammaln(y + n));
+  }
+  NGB_HD void Gradient(double mu, double n, double log_ratio, double psi_n, double y, double psi_yn, double* g) const {
+    g[0] = FiniteGrad(mu * (-y * (n + mu) * (-mu / ((n + mu) * (n + mu)) + 1.0 / (n + mu)) / mu + n / (n + mu)));
+    g[1] = FiniteGrad(n * (y / (n + mu) - (n + mu) * (-n / ((n + mu) * (n + mu)) + 1.0 / (n + mu)) - log_ratio + psi_n -
+                           psi_yn));
+  }
+  NGB_HD void DScore(const double* p, const RowT& t, double* out) const {
+    const double mu = LogParam<M>(p[0]), n = LogParam<M>(p[1]);
+    Gradient(mu, n, M::Log(n / (n + mu)), M::digamma(n), t.y, M::digamma(t.y + n), out);
+  }
+  // The counts have the weights of a negative binomial with the size and mean the
+  // class samples with:
+  //   log w(y) = lgamma(y + size) - lgamma(y + 1) + y log(mean / (size + mean)) + const,
+  // or, for a size so large that the first term has no digits left for y, the
+  // Poisson weights it tends to: -lgamma(y + 1) + y log(mean).
+  NGB_HD void Metric(const double* p, double* m) const {
+    for (int q = 0; q < 4; q++) m[q] = 0.0;
+    const double mu = LogParam<M>(p[0]), n = LogParam<M>(p[1]);
+    const double mean = SampledParam<M>(p[0]), size = SampledParam<M>(p[1]);
+    if (!(size > 0) || !(mean > 0) || !IsFinite(size) || !IsFinite(mean)) return;
+    // where the weight is: 40 standard deviations around the mean, and 40 times the
+    // length over which the tail falls to 1/e
+    const double tail = 1 + mean / size;
+    const double sigma = sqrt(mean * tail);
+    const double smooth = sigma > tail ? sigma : tail;
+    double lo = floor(mean - 40 * sigma);
+    if (!(lo > 0)) lo = 0;
+    const double hi = ceil(mean + 40 * smooth) + 40;
+    if (!(hi < 4e15)) return;
+    const bool poisson = size > 1e9 * (hi + 1);
+    const double slope = poisson ? M::Log(mean) : M::Log(mean / (size + mean));
+    const double at = floor(mean);  // the weights are taken relative to this count
+    const double log_at = (poisson ? 0.0 : M::gammaln(at + size)) - M::gammaln(at + 1) + at * slope;
+    const double log_ratio = M::Log(n / (n + mu)), psi_n = M::digamma(n);
+    double total = 0.0, g[2];
+    int blocks = 0;
+    for (double first = lo; first <= hi;) {
+      if (++blocks > kMaxMetricTerms) {
+        for (int q = 0; q < 4; q++) m[q] = 0.0;
+        return;
+      }
+      double h = MetricBlock(first, smooth);
+      if (first + h - 1 > hi) h = hi - first + 1;
+      for (int node = 0; node < (h == 1.0 ? 1 : 2); node++) {
+        const double y = MetricNode(first, h, node);
+        const double w = (h == 1.0 ? 1.0 : h / 2) *
+                         M::Exp((poisson ? 0.0 : M::gammaln(y + size)) - M::gammaln(y + 1) + y * slope - log_at);
+        Gradient(mu, n, log_ratio, psi_n, y, M::digamma(y + n), g);
+        m[0] += w * g[0] * g[0];
+        m[1] += w * g[0] * g[1];
+        m[3] += w * g[1] * g[1];
+        total += w;
+      }
+      first += h;
+    }
+    if (!(total > 0) || !IsFinite(total)) {
+      for (int q = 0; q < 4; q++) m[q] = 0.0;
+      return;
+    }
+    m[0] = FiniteMetric(m[0] / total) + 1e-8;
+    m[1] = FiniteMetric(m[1] / total);
+    m[2] = m[1];
+    m[3] = FiniteMetric(m[3] / total) + 1e-8;
+  }
+};
+
+// =============================================================================
 // Multivariate normal with a log score, for up to MaxP dimensions:
 // ngboost/distns/multivariate_normal.py (dist/mvn_exact.cc has the form that
 // reproduces the reference's bits).
@@ -1103,6 +1327,11 @@ bool VisitRow(const KernelSpec& spec, F&& f) {
     return f(CategoricalLog<M, 100>(static_cast<int>(spec.size))), true;
   if (d == "Beta") return f(BetaLog<M>()), true;
   if (d == "BetaBernoulli" && spec.size == 2) return f(BetaBernoulliLog<M>()), true;
+  if (d == "LogitNormal") return f(LogitNormalLog<M>()), true;
+  if (d == "BetaBinomial" && spec.size >= 1 && spec.size <= kMaxMetricTerms)
+    return f(BetaBinomialLog<M>(static_cast<int>(spec.size))), true;
+  if (d == "BetaBinomialEstN") return f(BetaBinomialLog<M>(0)), true;
+  if (d == "NegativeBinomial") return f(NegativeBinomialLog<M>()), true;
   if (d == "MVN" && spec.size >= 1 && spec.size <= 5) return f(MvnLog<M, 5>(static_cast<int>(spec.size))), true;
   if (d == "MVN" && spec.size >= 6 && spec.size <= 16) return f(MvnLog<M, 16>(static_cast<int>(spec.size))), true;
   return false;
