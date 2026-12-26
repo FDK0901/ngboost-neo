@@ -15,6 +15,7 @@ import warnings
 import weakref
 
 import numpy as np
+from joblib import Parallel, delayed
 from scipy.sparse import issparse
 from sklearn.base import clone
 from sklearn.model_selection import train_test_split
@@ -509,6 +510,32 @@ class NGBoost:
         m, n = X.shape
         return self._pred_param_array(X, max_iter)
 
+    def sample(self, X, Y, sample_weight, params):
+        idxs = np.arange(len(Y))
+        col_idx = np.arange(X.shape[1])
+
+        if self.minibatch_frac != 1.0:
+            sample_size = int(self.minibatch_frac * len(Y))
+            idxs = self._rng.choice(np.arange(len(Y)), sample_size, replace=False)
+
+        if self.col_sample != 1.0:
+            if self.col_sample > 0.0:
+                col_size = max(1, int(self.col_sample * X.shape[1]))
+            else:
+                col_size = 0
+            col_idx = self._rng.choice(np.arange(X.shape[1]), col_size, replace=False)
+
+        weight_batch = None if sample_weight is None else sample_weight[idxs]
+
+        return (
+            idxs,
+            col_idx,
+            X[idxs, :][:, col_idx],
+            Y[idxs],
+            weight_batch,
+            params[idxs, :],
+        )
+
     def _base_learners(self):
         if not isinstance(self.Base, (list, tuple)):
             return [self.Base] * self.Manifold.n_params
@@ -521,6 +548,83 @@ class NGBoost:
                 f"got {len(self.Base)}."
             )
         return self.Base
+
+    def fit_base(self, X, grads, sample_weight=None):
+        base_learners = self._base_learners()
+        # Seed only the base learners that have no random_state of their own,
+        # drawing from self._rng in this single thread so serial and
+        # parallel fits agree. Learners that already fix their own randomness are
+        # left untouched, so their RNG stream is not perturbed (this mirrors how
+        # scikit learn's forests seed their sub estimators).
+        seeds = [
+            (
+                int(self._rng.randint(np.iinfo(np.int32).max))
+                if base.get_params().get("random_state", "set") is None
+                else None
+            )
+            for base in base_learners
+        ]
+
+        def _fit_one(base, g, seed):
+            learner = clone(base)
+            if seed is not None:
+                learner.set_params(random_state=seed)
+            if sample_weight is None:
+                return learner.fit(X, g)
+            return learner.fit(X, g, sample_weight=sample_weight)
+
+        if self.n_jobs in (None, 1):
+            models = [
+                _fit_one(base, g, seed)
+                for base, g, seed in zip(base_learners, grads.T, seeds)
+            ]
+        else:
+            if issparse(X) and X.format in ("csr", "csc", "bsr"):
+                # Canonicalize once so the threaded fits do not race on an in
+                # place sort_indices of this shared matrix. Only the compressed
+                # formats have sortable indices; sklearn copies the rest.
+                X.sort_indices()
+            models = Parallel(n_jobs=self.n_jobs, backend="threading")(
+                delayed(_fit_one)(base, g, seed)
+                for base, g, seed in zip(base_learners, grads.T, seeds)
+            )
+        fitted = np.array([m.predict(X) for m in models]).T
+        self.base_models.append(models)
+        return fitted
+
+    # pylint: disable=too-many-positional-arguments
+    def line_search(self, resids, start, Y, sample_weight=None, scale_init=1):
+        D_init = self.Manifold(start.T)
+        loss_init = D_init.total_score(Y, sample_weight)
+        scale = scale_init
+
+        # A trial step can be far too large (it is not multiplied by the learning
+        # rate), so computing its loss can overflow. Such a step gets a non-finite
+        # or larger loss and is rejected below, so its warnings are only noise.
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            # first scale up
+            while True:
+                scaled_resids = resids * scale
+                D = self.Manifold((start - scaled_resids).T)
+                loss = D.total_score(Y, sample_weight)
+                norm = np.mean(np.linalg.norm(scaled_resids, axis=1))
+                if not np.isfinite(loss) or loss > loss_init or scale > 256:
+                    break
+                scale = scale * 2
+
+            # then scale down
+            while True:
+                scaled_resids = resids * scale
+                D = self.Manifold((start - scaled_resids).T)
+                loss = D.total_score(Y, sample_weight)
+                norm = np.mean(np.linalg.norm(scaled_resids, axis=1))
+                if norm < self.tol:
+                    break
+                if np.isfinite(loss) and loss < loss_init:
+                    break
+                scale = scale * 0.5
+        self.scalings.append(scale)
+        return scale
 
     # pylint: disable=too-many-positional-arguments
     def fit(
@@ -748,7 +852,8 @@ class NGBoost:
         else:
             X_val = Y_val = None
 
-        self._boost(
+        boost = self._boost_with_methods if self._overrides_a_step() else self._boost
+        boost(
             X,
             Y,
             sample_weight,
@@ -760,6 +865,49 @@ class NGBoost:
             early_stopping_rounds,
         )
         return self
+
+    def _publish_model(self, model, bridge, base_learners, first, forced_python):
+        """Mirror the native model in base_models, scalings and col_idxs."""
+        state = self._state()
+        if forced_python:
+            # the model built for this call holds Python learners only
+            state.model = model
+            state.origin = {}
+        state.objs = bridge.objs
+        state.fit_bases.append((first, [clone(base) for base in base_learners]))
+        self.scalings = model.scales()
+        self.col_idxs = list(self.col_idxs[:first]) + model.col_idxs(first)
+        current = self.base_models
+        if isinstance(current, _LazyModels) and current._source is not None:
+            rows = list(list.__iter__(current))  # rows created so far
+        else:
+            rows = list(current)
+        if model.n_iterations > len(rows):
+            source = lambda lazy, model=model, bases=state.fit_bases, objs=state.objs, ref=weakref.ref(self): _materialize(  # noqa: E731
+                lazy, model, bases, objs, ref
+            )
+            self.base_models = _LazyModels(rows, source=source, total=model.n_iterations)
+        else:
+            self.base_models = rows
+        state.fp = self._fingerprint()
+
+    def _numpy_warnings(self, Y, Y_val, sample_weight, val_sample_weight):
+        """What the core calls the first time a kernel overflows, divides by zero or
+        meets an invalid value in each kind of step: the same step in NumPy, which
+        issues its own warnings (or raises, under np.errstate(all="raise"))."""
+
+        def replay(kind, rows, params):
+            D = self.Manifold(params.T)
+            if kind == "val":
+                D.total_score(Y_val, sample_weight=val_sample_weight)
+                return
+            Yb = Y if rows is None else Y[rows]
+            if kind == "grad":
+                D.grad(Yb, natural=self.natural_gradient)
+            else:
+                D.total_score(Yb, sample_weight=None if sample_weight is None or rows is None else sample_weight[rows])
+
+        return replay
 
     # pylint: disable=too-many-positional-arguments
     def _boost(
@@ -775,6 +923,11 @@ class NGBoost:
         early_stopping_rounds,
     ):
         """Run the boosting iterations of partial_fit in the native core."""
+        # the arguments the reference hands to range() and joblib, which refuse a
+        # fractional n_estimators and n_jobs=0
+        range(len(self.col_idxs), self.n_estimators + len(self.col_idxs))
+        if self.n_jobs is not None and self.n_jobs == 0:
+            raise ValueError("n_jobs == 0 in Parallel has no meaning")
         device, method = self._resolve_engine()
         threads = _native.n_threads(self.n_jobs)
         has_val = X_val is not None
@@ -878,6 +1031,7 @@ class NGBoost:
             for s, base in zip(tree_specs, base_learners)
         ]
         bridge.base_learners = base_learners
+        bridge.n_jobs = self.n_jobs
         bridge.data[_native.TRAIN] = X
         bridge.data[_native.VAL] = X_val
 
@@ -949,33 +1103,38 @@ class NGBoost:
             ),
         }
 
+        if spec is not None and not device.startswith(("cuda", "rocm", "mlx")):
+            hooks["on_fp_error"] = self._numpy_warnings(Y, Y_val, sample_weight, val_sample_weight)
+
         rng_state = self._rng.get_state()
         first = model.n_iterations
-        out = _core.fit(
-            model,
-            config,
-            manifold_spec,
-            learner_specs,
-            train_ds,
-            sample_weight,
-            val_ds,
-            val_sample_weight if has_val else None,
-            np.ascontiguousarray(rng_state[1], dtype=np.uint32),
-            int(rng_state[2]),
-            bridge,
-            hooks,
-        )
-        self._rng.set_state(
-            (rng_state[0], out["rng_key"], int(out["rng_pos"]), rng_state[3], rng_state[4])
-        )
 
-        # ---- publish the fitted state ----
+        def _publish(rng_key, rng_pos):
+            self._rng.set_state((rng_state[0], rng_key, int(rng_pos), rng_state[3], rng_state[4]))
+            self._publish_model(model, bridge, base_learners, first, forced_python)
+
+        try:
+            out = _core.fit(
+                model,
+                config,
+                manifold_spec,
+                learner_specs,
+                train_ds,
+                sample_weight,
+                val_ds,
+                val_sample_weight if has_val else None,
+                np.ascontiguousarray(rng_state[1], dtype=np.uint32),
+                int(rng_state[2]),
+                bridge,
+                hooks,
+            )
+        except BaseException:
+            # interrupted, or an error in a callback: keep the finished iterations
+            _publish(*model.interrupted_rng(rng_state[1], int(rng_state[2])))
+            raise
+        _publish(out["rng_key"], out["rng_pos"])
+
         state = self._state()
-        if forced_python:
-            # the model built for this call holds Python learners only
-            state.model = model
-            state.origin = {}
-        state.objs = bridge.objs
         state.report = {
             "distribution": spec is not None,
             "trees": [s is not None for s in tree_specs],
@@ -991,22 +1150,6 @@ class NGBoost:
             "threads": threads,
             "seconds": dict(out["timing"]),
         }
-        state.fit_bases.append((first, [clone(base) for base in base_learners]))
-        self.scalings = model.scales()
-        self.col_idxs = list(self.col_idxs[:first]) + model.col_idxs(first)
-        current = self.base_models
-        if isinstance(current, _LazyModels) and current._source is not None:
-            rows = list(list.__iter__(current))  # rows created so far
-        else:
-            rows = list(current)
-        if model.n_iterations > len(rows):
-            source = lambda lazy, model=model, bases=state.fit_bases, objs=state.objs, ref=weakref.ref(self): _materialize(  # noqa: E731
-                lazy, model, bases, objs, ref
-            )
-            self.base_models = _LazyModels(rows, source=source, total=model.n_iterations)
-        else:
-            self.base_models = rows
-        state.fp = self._fingerprint()
 
         if out["has_best"]:
             self.best_val_loss_itr = int(out["best_val_loss_itr"])
@@ -1029,6 +1172,157 @@ class NGBoost:
             val_loss_list = (
                 raw_val if (val_loss_monitor and has_val) else list(out["val_loss_list"])
             )
+            self.evals_result["val"] = {metric: val_loss_list}
+
+    # ------------------------------------------------------------------
+    # the reference's loop, for subclasses that change one of its steps
+    # ------------------------------------------------------------------
+
+    def _overrides_a_step(self):
+        """Whether sample, fit_base, line_search or pred_param is not the one
+        defined here: the native loop would not call the replacement."""
+        return any(
+            name in self.__dict__ or getattr(type(self), name) is not getattr(NGBoost, name)
+            for name in ("sample", "fit_base", "line_search", "pred_param")
+        )
+
+    # pylint: disable=too-many-positional-arguments
+    def _boost_with_methods(
+        self,
+        X,
+        Y,
+        sample_weight,
+        X_val,
+        Y_val,
+        val_sample_weight,
+        train_loss_monitor,
+        val_loss_monitor,
+        early_stopping_rounds,
+    ):
+        """The boosting loop of the reference, calling self.sample, self.fit_base,
+        self.line_search and self.pred_param."""
+        if self.__dict__.get("_collective") is not None:
+            raise ValueError(
+                "a distributed fit runs natively on every worker and cannot call an "
+                "overridden sample, fit_base, line_search or pred_param."
+            )
+        device, method = self._resolve_engine()
+        if device != "cpu" or method == "hist":
+            warnings.warn(
+                "an overridden sample, fit_base, line_search or pred_param runs the Python "
+                "loop with the base learners as given; device and tree_method are ignored.",
+                RuntimeWarning,
+                stacklevel=4,
+            )
+        # rows created natively become ordinary list entries that can be appended to
+        self.base_models = list(self.base_models)
+        self.scalings = list(self.scalings)
+        self.col_idxs = list(self.col_idxs)
+        loss_list = []
+        params = self.pred_param(X)
+        if X_val is not None and Y_val is not None:
+            val_params = self.pred_param(X_val)
+            val_loss_list = []
+            best_val_loss = np.inf
+
+        if not train_loss_monitor:
+            train_loss_monitor = lambda D, Y, W: D.total_score(  # noqa: E731
+                Y, sample_weight=W
+            )
+
+        if not val_loss_monitor:
+            val_loss_monitor = lambda D, Y: D.total_score(  # noqa: E731
+                Y, sample_weight=val_sample_weight
+            )
+
+        for itr in range(len(self.col_idxs), self.n_estimators + len(self.col_idxs)):
+            _, col_idx, X_batch, Y_batch, weight_batch, P_batch = self.sample(
+                X, Y, sample_weight, params
+            )
+            self.col_idxs.append(col_idx)
+
+            D = self.Manifold(P_batch.T)
+
+            loss_list += [train_loss_monitor(D, Y_batch, weight_batch)]
+            loss = loss_list[-1]
+            grads = D.grad(Y_batch, natural=self.natural_gradient)
+            if not np.all(np.isfinite(grads)):
+                raise ValueError(
+                    f"The fit diverged at iteration {itr}: the gradient has "
+                    "non-finite values, usually because a predicted parameter "
+                    "overflowed or went to 0. Try a lower learning_rate, a base "
+                    "learner with shallower trees or larger leaves, or early "
+                    "stopping with a validation set."
+                )
+
+            proj_grad = self.fit_base(X_batch, grads, weight_batch)
+            scale = self.line_search(proj_grad, P_batch, Y_batch, weight_batch)
+
+            params -= (
+                self.learning_rate
+                * scale
+                * np.array([m.predict(X[:, col_idx]) for m in self.base_models[-1]]).T
+            )
+
+            val_loss = 0
+            if X_val is not None and Y_val is not None:
+                val_params -= (
+                    self.learning_rate
+                    * scale
+                    * np.array(
+                        [m.predict(X_val[:, col_idx]) for m in self.base_models[-1]]
+                    ).T
+                )
+                val_loss = val_loss_monitor(self.Manifold(val_params.T), Y_val)
+                val_loss_list += [val_loss]
+                if val_loss < best_val_loss:
+                    best_val_loss, self.best_val_loss_itr = val_loss, itr
+                if (
+                    early_stopping_rounds is not None
+                    and len(val_loss_list) > early_stopping_rounds
+                    and best_val_loss
+                    < np.min(np.array(val_loss_list[-early_stopping_rounds:]))
+                ):
+                    if self.verbose:
+                        print("== Early stopping achieved.")
+                        print(
+                            f"== Best iteration / VAL{self.best_val_loss_itr} (val_loss={best_val_loss:.4f})"
+                        )
+                    break
+
+            if (
+                self.verbose
+                and int(self.verbose_eval) > 0
+                and itr % int(self.verbose_eval) == 0
+            ):
+                grad_norm = np.linalg.norm(grads, axis=1).mean() * scale
+                print(
+                    f"[iter {itr}] loss={loss:.4f} val_loss={val_loss:.4f} scale={scale:.4f} "
+                    f"norm={grad_norm:.4f}"
+                )
+
+            if np.linalg.norm(proj_grad, axis=1).mean() < self.tol:
+                if self.verbose:
+                    print(f"== Quitting at iteration / GRAD {itr}")
+                break
+
+        state = self._state()
+        state.reset()
+        state.report = {
+            "distribution": False,
+            "trees": [False] * self.Manifold.n_params,
+            "tree_method": "python",
+            "device": "cpu",
+            "on_device": False,
+            "host_gradient_steps": 0,
+            "gpu_repeats": 0,
+            "threads": 1,
+            "seconds": {},
+        }
+        self.evals_result = {}
+        metric = self.Score.__name__.upper()
+        self.evals_result["train"] = {metric: loss_list}
+        if X_val is not None and Y_val is not None:
             self.evals_result["val"] = {metric: val_loss_list}
 
     def _set_base_params(self, parameters):

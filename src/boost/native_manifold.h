@@ -2,6 +2,7 @@
 #pragma once
 
 #include <memory>
+#include <atomic>
 #include <vector>
 
 #include "boost/interfaces.h"
@@ -48,6 +49,8 @@ class NativeManifold final : public Manifold {
   void Grad(const DataRef& data, const RowSet& rows, const double* params, bool natural,
             double* out) override;
 
+  bool TakeFpError() override { return fp_error_.exchange(false); }
+
   const DistKernel& kernel() const { return *kernel_; }
 
  private:
@@ -66,7 +69,12 @@ class NativeManifold final : public Manifold {
     return kernel_->uses_blas() && !lapack::ParallelCallsScale() ? 1 : n_threads_;
   }
 
+  // Runs f(b, e) over the rows in parallel and notes floating-point errors.
+  template <class F>
+  void Rows(intp n, int threads, F&& f);
+
   std::unique_ptr<DistKernel> kernel_;
+  std::atomic<bool> fp_error_{false};
   int n_threads_;
   bool exact_;
   std::vector<TargetStore> targets_;  // indexed by DataRef::token

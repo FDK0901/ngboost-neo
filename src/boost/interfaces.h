@@ -60,6 +60,9 @@ class Manifold {
   // Manifold(params.T).grad(Y[rows], natural): out is (rows.n x K).
   virtual void Grad(const DataRef& data, const RowSet& rows, const double* params, bool natural,
                     double* out) = 0;
+  // Whether the calls since the last TakeFpError overflowed, divided by zero or
+  // met an invalid value (what NumPy warns about); resets the answer.
+  virtual bool TakeFpError() { return false; }
 };
 
 // One training batch: the rows and columns sampled for a boosting iteration.

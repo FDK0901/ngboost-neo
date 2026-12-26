@@ -8,13 +8,14 @@ version = "0.1.0"
 description = "NGBoost (natural gradient boosting for probabilistic prediction) with a C++ core: multi-core, GPU and distributed, and bit-for-bit compatible with the Python reference on CPU."
 readme = "README.md"
 license = { text = "Apache-2.0" }
-requires-python = ">=3.10"
+requires-python = ">=3.12"  # as scikit-learn 1.10
 # The same runtime dependencies as the reference implementation, whose public
 # modules (including ngboost.evaluation) this package reproduces.
 dependencies = [
     "numpy>=1.21.2",
     "scipy>=1.7.2",
-    "scikit-learn>=1.6,<2.0",
+    # trees are exchanged in the private memory layout of this release series
+    "scikit-learn>=1.10,<1.11",
     "sympy>=1.12",
     "joblib>=1.2",
     "tqdm>=4.3",
@@ -30,8 +31,8 @@ mlx = ["mlx"]
 cmake.version = ">=3.24"
 cmake.build-type = "Release"
 wheel.packages = ["python/ngboost_neo"]
-sdist.include = ["src", "include", "third_party", "python", "CMakeLists.txt", "LICENSE", "NOTICE", "README.md"]
-sdist.exclude = ["tools", "tests", "bench", "docs", "build*"]
+sdist.include = ["src", "include", "third_party", "python", "tools/gen_metal.py", "CMakeLists.txt", "LICENSE", "NOTICE", "README.md"]
+sdist.exclude = ["tools/refenv", "tools/spike", "tools/*.sh", "tools/mlx_soak.py", "tools/lan_dask_test.py", "tests", "bench", "docs", "build*"]
 
 # GPU backends are chosen when the wheel is built, for example:
 #   pip install . -C cmake.define.NGB_USE_CUDA=ON        (NVIDIA, needs the CUDA toolkit)

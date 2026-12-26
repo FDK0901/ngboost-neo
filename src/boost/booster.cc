@@ -183,6 +183,15 @@ FitOutput FitLoop(Model* model, const BoosterConfig& cfg, Manifold* manifold,
     return s[0] / s[1];
   };
 
+  // NumPy would warn the first time a step of each kind goes wrong.
+  bool told_loss = false, told_grad = false, told_val = false;
+  auto fp_check = [&](const char* kind, bool* told, const RowSet& r, const double* prm) {
+    if (manifold->TakeFpError() && hooks.on_fp_error && !*told) {
+      *told = true;
+      hooks.on_fp_error(kind, r, prm);
+    }
+  };
+
   std::vector<double> params(static_cast<size_t>(n * k));
   PredParam(*model, cfg.learning_rate, train, 0, nt, params.data());
 
@@ -269,11 +278,13 @@ FitOutput FitLoop(Model* model, const BoosterConfig& cfg, Manifold* manifold,
     // ---- loss and gradient ----
     double loss = hooks.train_monitor ? hooks.train_monitor(rows, pb, wb)
                                       : total_score(train, rows, pb, wb);
+    fp_check("loss", &told_loss, rows, pb);
     out.loss_list.push_back(loss);
     watch.Lap(&out.t_loss);
 
     grads.resize(static_cast<size_t>(nb * k));
     manifold->Grad(train, rows, pb, cfg.natural_gradient, grads.data());
+    fp_check("grad", &told_grad, rows, pb);
     double not_finite = AllFinite(grads.data(), nb * k) ? 0.0 : 1.0;
     if (comm != nullptr) comm->MaxF64(&not_finite, 1);
     if (not_finite != 0.0) {
@@ -379,7 +390,14 @@ FitOutput FitLoop(Model* model, const BoosterConfig& cfg, Manifold* manifold,
       rec.learners[static_cast<size_t>(j)]->PredictBatch(batch, pred_scratch->data());
       for (intp i = 0; i < nb; i++) proj[static_cast<size_t>(i * k + j)] = (*pred_scratch)[static_cast<size_t>(i)];
     };
-    if (all_native && nt > 1 && k > 1) {
+    if (hooks.fit_all) {
+      rec.learners = hooks.fit_all(batch, grads.data(), k, wb, seeds);
+      pred.resize(static_cast<size_t>(nb));
+      for (intp j = 0; j < k; j++) {
+        rec.learners[static_cast<size_t>(j)]->PredictBatch(batch, pred.data());
+        for (intp i = 0; i < nb; i++) proj[static_cast<size_t>(i * k + j)] = pred[static_cast<size_t>(i)];
+      }
+    } else if (all_native && nt > 1 && k > 1) {
       ParallelTasks(k, nt, [&](intp j) {
         std::vector<double> g_local, pred_local;
         fit_one(j, &g_local, &pred_local);
@@ -395,6 +413,7 @@ FitOutput FitLoop(Model* model, const BoosterConfig& cfg, Manifold* manifold,
         [&](const double* prm) { return total_score(train, rows, prm, wb); },
         [&](const double* r) { return mean_row_norm(r, nb); }, proj.data(), pb, nb, k, cfg.tol);
     if (comm != nullptr) comm->Broadcast(&ls, sizeof(ls));  // rank 0 decides
+    manifold->TakeFpError();  // the reference silences the line search
     rec.scale = ls.scale;
     rec.scale_is_int = ls.is_int != 0;
     rec.col_idx = col_idx;
@@ -413,19 +432,23 @@ FitOutput FitLoop(Model* model, const BoosterConfig& cfg, Manifold* manifold,
       }
     }
 
+    model->iterations.push_back(std::move(rec));
+    const IterationRecord& done = model->iterations.back();
+
     double val_loss = 0.0;
     bool stop = false;
     if (val != nullptr) {
       const intp nv = val->n;
       std::vector<double> vpred(static_cast<size_t>(nv));
       for (intp j = 0; j < k; j++) {
-        rec.learners[static_cast<size_t>(j)]->PredictAll(*val, col_idx.data(), n_cols, nt, vpred.data());
+        done.learners[static_cast<size_t>(j)]->PredictAll(*val, col_idx.data(), n_cols, nt, vpred.data());
         for (intp i = 0; i < nv; i++) val_params[static_cast<size_t>(i * k + j)] -= step * vpred[static_cast<size_t>(i)];
       }
       RowSet vrows;
       vrows.n = nv;
       val_loss = hooks.val_monitor ? hooks.val_monitor(val_params.data())
                                    : total_score(*val, vrows, val_params.data(), val_weight);
+      fp_check("val", &told_val, vrows, val_params.data());
       out.val_loss_list.push_back(val_loss);
       if (val_loss < best_val_loss) {
         best_val_loss = val_loss;
@@ -441,7 +464,6 @@ FitOutput FitLoop(Model* model, const BoosterConfig& cfg, Manifold* manifold,
       }
     }
 
-    model->iterations.push_back(std::move(rec));
     watch.Lap(&out.t_update);
     if (stop) break;
 
@@ -624,13 +646,16 @@ FitOutput FitLoopOnDevice(Model* model, const BoosterConfig& cfg, HistContext* c
     const double step = cfg.learning_rate * scale;
     trainer->Step(step);
 
+    model->iterations.push_back(std::move(rec));
+    const IterationRecord& done = model->iterations.back();
+
     double val_loss = 0.0;
     bool stop = false;
     if (val != nullptr) {
       const intp nv = val->n;
       std::vector<double> vpred(static_cast<size_t>(nv));
       for (intp j = 0; j < k; j++) {
-        rec.learners[static_cast<size_t>(j)]->PredictAll(*val, col_idx.data(), n_cols, nt, vpred.data());
+        done.learners[static_cast<size_t>(j)]->PredictAll(*val, col_idx.data(), n_cols, nt, vpred.data());
         for (intp i = 0; i < nv; i++) val_params[static_cast<size_t>(i * k + j)] -= step * vpred[static_cast<size_t>(i)];
       }
       RowSet vrows;
@@ -651,7 +676,6 @@ FitOutput FitLoopOnDevice(Model* model, const BoosterConfig& cfg, HistContext* c
       }
     }
 
-    model->iterations.push_back(std::move(rec));
     watch.Lap(&out.t_update);
     if (stop) break;
 

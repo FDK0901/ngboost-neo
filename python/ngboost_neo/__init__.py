@@ -17,6 +17,9 @@ __all__ = [
 ]
 
 __version__ = "0.1.0"
+# The release of the Python reference whose behaviour this package has; what
+# `ngboost.__version__` says through the ngboost-neo-compat alias.
+__reference_version__ = "0.6.1.dev0"
 
 # Use the linear algebra and the exp / log / power NumPy itself uses on this
 # machine (see _native.bind_numpy_lapack and _native.bind_numpy_math).

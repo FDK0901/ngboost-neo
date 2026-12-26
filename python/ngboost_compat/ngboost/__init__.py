@@ -49,7 +49,10 @@ for _name, _module in list(sys.modules.items()):
         sys.modules.setdefault(_ALIAS + _name[len(_SOURCE):], _module)
 
 from ngboost_neo import *  # noqa: E402,F401,F403  pylint: disable=wrong-import-position
-from ngboost_neo import __all__, __version__  # noqa: E402,F401  pylint: disable=wrong-import-position
+from ngboost_neo import __all__  # noqa: E402,F401  pylint: disable=wrong-import-position
+
+# code that checks the version asks which ngboost behaviour it gets
+__version__ = _neo.__reference_version__
 
 for _attr in ("distns", "scores", "learners", "manifold", "helpers", "evaluation", "api", "ngboost"):
     globals()[_attr] = importlib.import_module(_ALIAS + "." + _attr)

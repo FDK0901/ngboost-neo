@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cfenv>
 #include <cstring>
 #include <mutex>
 
@@ -102,13 +103,23 @@ Targets Slice(const Targets& t, intp b) {
 
 }  // namespace
 
+template <class F>
+void NativeManifold::Rows(intp n, int threads, F&& f) {
+  constexpr int kErrors = FE_OVERFLOW | FE_DIVBYZERO | FE_INVALID;
+  ParallelFor(n, threads, kRowChunk, [&](intp b, intp e) {
+    std::feclearexcept(kErrors);
+    f(b, e);
+    if (std::fetestexcept(kErrors) != 0) fp_error_ = true;
+  });
+}
+
 double NativeManifold::TotalScore(const DataRef& data, const RowSet& rows, const double* params,
                                   const double* weights) {
   Gathered g;
   Gather(data, rows, &g);
   const intp n = rows.n, k = kernel_->n_params();
   std::vector<double> score(static_cast<size_t>(n));
-  ParallelFor(n, KernelThreads(), kRowChunk, [&](intp b, intp e) {
+  Rows(n, KernelThreads(), [&](intp b, intp e) {
     kernel_->Score(params + b * k, Slice(g.t, b), e - b, score.data() + b);
   });
   if (weights == nullptr) return NpMean(score.data(), n);
@@ -125,7 +136,7 @@ void NativeManifold::ScoreSums(const DataRef& data, const RowSet& rows, const do
   Gather(data, rows, &g);
   const intp n = rows.n, k = kernel_->n_params();
   std::vector<double> score(static_cast<size_t>(n));
-  ParallelFor(n, KernelThreads(), kRowChunk, [&](intp b, intp e) {
+  Rows(n, KernelThreads(), [&](intp b, intp e) {
     kernel_->Score(params + b * k, Slice(g.t, b), e - b, score.data() + b);
   });
   if (weights == nullptr) {
@@ -145,18 +156,18 @@ void NativeManifold::Grad(const DataRef& data, const RowSet& rows, const double*
   const intp n = rows.n, k = kernel_->n_params();
   if (natural && !exact_) {
     std::atomic<bool> closed{true};
-    ParallelFor(n, n_threads_, kRowChunk, [&](intp b, intp e) {
+    Rows(n, n_threads_, [&](intp b, intp e) {
       if (closed && !kernel_->Natural(params + b * k, Slice(g.t, b), e - b, out + b * k)) closed = false;
     });
     if (closed) return;
   }
   const int threads = KernelThreads();
-  ParallelFor(n, threads, kRowChunk, [&](intp b, intp e) {
+  Rows(n, threads, [&](intp b, intp e) {
     kernel_->DScore(params + b * k, Slice(g.t, b), e - b, out + b * k);
   });
   if (!natural) return;
   std::vector<double> metric(static_cast<size_t>(n * k * k));
-  ParallelFor(n, threads, kRowChunk, [&](intp b, intp e) {
+  Rows(n, threads, [&](intp b, intp e) {
     kernel_->Metric(params + b * k, e - b, metric.data() + b * k * k);
   });
   NaturalGradient(metric.data(), out, n, k, n_threads_, exact_);

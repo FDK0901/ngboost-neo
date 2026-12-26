@@ -60,6 +60,14 @@ struct FitHooks {
   std::function<void(int kind, intp itr, double value)> on_message;
   // Called between iterations; lets the host check for interrupts.
   std::function<void()> on_iteration_end;
+  // The kernels hit a floating-point error for the first time in a step of this
+  // kind: "loss" (rows and parameters of the batch), "grad" or "val".
+  std::function<void(const char* kind, const RowSet& rows, const double* params)> on_fp_error;
+  // Fits all learners of an iteration at once (null: one after the other).
+  // `grads` is (rows x K), row-major.
+  std::function<std::vector<std::unique_ptr<FittedLearner>>(const FitBatch& batch, const double* grads, intp k,
+                                                            const double* w, const std::vector<std::int64_t>& seeds)>
+      fit_all;
 };
 
 struct FitOutput {

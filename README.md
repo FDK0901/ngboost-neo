@@ -102,7 +102,7 @@ first worker's account of the fit. See [docs/distributed.md](docs/distributed.md
 
 ## Building
 
-Requirements: a C++17 compiler, CMake ≥ 3.24, Python ≥ 3.10.
+Requirements: a C++17 compiler, CMake ≥ 3.24, Python ≥ 3.12.
 
 ```sh
 pip install .                                          # CPU
@@ -137,8 +137,9 @@ scikit-learn < 1.3) fail in the reference itself and fail here in the same way.
 ## Limits to know about
 
 - `tree_method="exact"` exists on the CPU only, and its bit-for-bit promise is
-  tied to the NumPy / SciPy / scikit-learn versions above; other versions are
-  expected to work but are not verified. AVX-512 was verified under an emulator
+  tied to the NumPy / SciPy / scikit-learn versions above; other NumPy and
+  SciPy versions are expected to work but are not verified. scikit-learn has to
+  be 1.10: trees are exchanged in its private memory layout. AVX-512 was verified under an emulator
   (Skylake-X), not on hardware. Windows has not been built or tested (no such
   machine was available).
 - `tree_method="hist"` needs `max_depth` between 1 and 12 and uses at most 255

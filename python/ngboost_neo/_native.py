@@ -13,12 +13,20 @@ import sys
 import warnings
 
 import numpy as np
+from joblib import Parallel, delayed
 from scipy.sparse import issparse
+import sklearn
 from sklearn.base import clone
 from sklearn.tree import DecisionTreeRegressor
 from sklearn.tree._tree import NODE_DTYPE, Tree  # pylint: disable=no-name-in-module
 
 from ngboost_neo import _core, _registry
+
+if NODE_DTYPE.itemsize != 96 or "split_kind" not in (NODE_DTYPE.names or ()):
+    raise ImportError(
+        "ngboost_neo exchanges trees with scikit-learn in the memory layout of "
+        f"scikit-learn 1.10; the installed version {sklearn.__version__} uses another one."
+    )
 
 TRAIN, VAL, PREDICT = 0, 1, 2
 
@@ -358,6 +366,7 @@ class Bridge:
         self.base_learners = base_learners
         self.objs = [] if objs is None else objs
         self.data = {}
+        self.n_jobs = None
         self._batch_key = None
         self._batch = None
 
@@ -389,6 +398,30 @@ class Bridge:
             fitted = learner.fit(X_batch, g, sample_weight=w)
         self.objs.append(fitted)
         return len(self.objs) - 1
+
+    def fit_many(self, ks, token, rows, col_idx, grads, w, seeds):
+        """Fit several base learners on one batch, in parallel as n_jobs asks
+        (None and 1: one after the other, as in the reference)."""
+        X_batch = self._select(token, rows, col_idx, building=True)
+        if issparse(X_batch) and X_batch.format in ("csr", "csc", "bsr"):
+            # once, so that the threads do not sort the shared matrix in place
+            X_batch.sort_indices()
+
+        def fit_one(k, g, seed):
+            learner = clone(self.base_learners[k])
+            if seed is not None:
+                learner.set_params(random_state=seed)
+            return learner.fit(X_batch, g) if w is None else learner.fit(X_batch, g, sample_weight=w)
+
+        fitted = Parallel(n_jobs=self.n_jobs, backend="threading")(
+            delayed(fit_one)(k, g, seed) for k, g, seed in zip(ks, grads, seeds)
+        )
+        self.objs.extend(fitted)
+        return list(range(len(self.objs) - len(fitted), len(self.objs)))
+
+    @property
+    def parallel(self):
+        return self.n_jobs not in (None, 1)
 
     def predict(self, handle, token, rows, col_idx):
         Xs = self._select(token, rows, col_idx)

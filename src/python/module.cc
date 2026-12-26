@@ -291,6 +291,9 @@ struct PyModel {
   PyModel& operator=(const PyModel&) = delete;
   PyModel(PyModel&&) = default;
   ngb::Model model;
+  // The generator's state when a fit was left by an exception.
+  std::vector<std::uint32_t> left_key;
+  int left_pos = 0;
 };
 
 nb::list IterationLearners(const ngb::IterationRecord& it) {
@@ -435,6 +438,16 @@ NB_MODULE(_core, m) {
              return out;
            },
            "first"_a = 0)
+      .def("interrupted_rng",
+           [](PyModel& self, U32Vector key, int pos) {
+             std::vector<std::uint32_t> k(key.data(), key.data() + key.shape(0));
+             if (!self.left_key.empty()) {
+               k.swap(self.left_key);
+               pos = self.left_pos;
+             }
+             self.left_key.clear();
+             return nb::make_tuple(CopyToNumpy<std::uint32_t>(k.data(), {k.size()}), pos);
+           })
       .def("truncate",
            [](PyModel& self, size_t n) {
              if (n < self.model.iterations.size()) self.model.iterations.resize(n);
@@ -514,6 +527,17 @@ NB_MODULE(_core, m) {
         if (rng_key.shape(0) != ngb::MT19937::kN) throw nb::value_error("rng key must have 624 entries");
         ngb::MT19937 rng(0);
         rng.SetState(rng_key.data(), rng_pos);
+        struct Leave {
+          PyModel& pm;
+          ngb::MT19937& rng;
+          int before = std::uncaught_exceptions();
+          ~Leave() {
+            if (std::uncaught_exceptions() <= before) return;
+            pm.left_key.assign(rng.key(), rng.key() + ngb::MT19937::kN);
+            pm.left_pos = rng.pos();
+          }
+        } leave{pm, rng};
+        pm.left_key.clear();
 
         // Distributed run: connect to the hub before anything else.
         std::unique_ptr<ngb::Communicator> comm;
@@ -649,6 +673,53 @@ NB_MODULE(_core, m) {
           hooks.on_message = [&](int kind, intp itr, double value) {
             nb::gil_scoped_acquire gil;
             on_message(kind, itr, value);
+          };
+        }
+        nb::object on_fp_error = hooks_spec.contains("on_fp_error") ? nb::object(hooks_spec["on_fp_error"]) : nb::none();
+        if (!on_fp_error.is_none()) {
+          hooks.on_fp_error = [&](const char* kind, const ngb::RowSet& rows, const double* params) {
+            nb::gil_scoped_acquire gil;
+            on_fp_error(kind, RowsObject(rows),
+                        CopyToNumpy<double>(params, {static_cast<size_t>(rows.n), static_cast<size_t>(k)}));
+          };
+        }
+        // Python base learners, several at a time when n_jobs asks for it.
+        std::vector<intp> py_learners;
+        for (intp j = 0; j < k; j++)
+          if (dynamic_cast<PyLearner*>(learners[static_cast<size_t>(j)]) != nullptr) py_learners.push_back(j);
+        if (py_learners.size() > 1 && !bridge_obj.is_none() && nb::cast<bool>(bridge_obj.attr("parallel"))) {
+          hooks.fit_all = [&](const ngb::FitBatch& batch, const double* grads, intp kk, const double* w,
+                              const std::vector<std::int64_t>& seeds) {
+            std::vector<std::unique_ptr<ngb::FittedLearner>> out(static_cast<size_t>(kk));
+            std::vector<double> g(static_cast<size_t>(batch.rows.n));
+            auto column = [&](intp j) {
+              for (intp i = 0; i < batch.rows.n; i++) g[static_cast<size_t>(i)] = grads[i * kk + j];
+            };
+            {
+              nb::gil_scoped_acquire gil;
+              nb::list ks, gs, ss;
+              for (intp j : py_learners) {
+                column(j);
+                ks.append(j);
+                gs.append(CopyToNumpy<double>(g.data(), {g.size()}));
+                const std::int64_t seed = seeds[static_cast<size_t>(j)];
+                ss.append(seed < 0 ? nb::none() : nb::object(nb::cast(seed)));
+              }
+              nb::object wobj = w == nullptr ? nb::none() : nb::cast(CopyToNumpy<double>(w, {g.size()}));
+              nb::object handles = bridge_obj.attr("fit_many")(
+                  ks, batch.data.token, RowsObject(batch.rows),
+                  CopyToNumpy<std::int64_t>(batch.col_idx, {static_cast<size_t>(batch.n_cols)}), gs, wobj, ss);
+              size_t q = 0;
+              for (nb::handle h : handles)
+                out[static_cast<size_t>(py_learners[q++])] = std::make_unique<PyFittedLearner>(nb::cast<std::int64_t>(h));
+            }
+            for (intp j = 0; j < kk; j++) {
+              if (out[static_cast<size_t>(j)]) continue;
+              column(j);
+              out[static_cast<size_t>(j)] =
+                  learners[static_cast<size_t>(j)]->Fit(batch, g.data(), w, seeds[static_cast<size_t>(j)]);
+            }
+            return out;
           };
         }
         hooks.on_iteration_end = []() {

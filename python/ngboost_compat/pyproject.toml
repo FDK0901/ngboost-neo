@@ -7,7 +7,7 @@ name = "ngboost-neo-compat"
 version = "0.1.0"
 description = "Makes `import ngboost` resolve to ngboost-neo. Do not install next to the `ngboost` package: both provide the same import name."
 license = { text = "Apache-2.0" }
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 dependencies = ["ngboost-neo==0.1.0"]
 
 [tool.setuptools]
