@@ -33,7 +33,8 @@ Verified by `tests/parity` (over 1100 tests) against the reference's release 0.7
 `v0.7.1`, commit `e332ba6`)
 with NumPy 2.5.5, SciPy 1.18.1 and scikit-learn 1.10.0, on macOS arm64, on
 Linux x86-64 (two AVX2 machines, and AVX-512 on a Sapphire Rapids cloud machine)
-and on Linux aarch64 (a Neoverse N1 cloud machine):
+and on Linux aarch64 (a container on the Apple machine; a Neoverse N1 cloud
+machine for the reference's earlier commit):
 
 - every built-in distribution, for `LogScore` and,
   where the reference has it, `CRPScore`: Normal, NormalFixedVar,
@@ -90,7 +91,10 @@ to resolve to this package with the optional `ngboost-neo-compat` package
 (`python/ngboost_compat`). With it the classes also say `ngboost.api.NGBRegressor`
 and so on in saved models, as the reference's do: a pickle or a skops file
 written here loads with the reference, and the reference's load here. The
-reference's unmodified tests pass through it.
+reference's unmodified tests pass through it. A file written with the alias
+names `ngboost...`, so whatever reads it (a Dask worker, another machine) needs
+the alias or the reference installed; without the alias the classes, and the
+files, say `ngboost_neo...`.
 
 ## C, C++ and Rust
 

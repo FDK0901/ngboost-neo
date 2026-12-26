@@ -54,6 +54,11 @@ fn both_engines_save_and_continue() {
         let mut copy = Model::from_bytes(&model.to_bytes().unwrap(), None, None).unwrap();
         assert_eq!(copy.predict_params(&test).unwrap(), params);
         assert_ne!(model.predict_params_at(&test, 5).unwrap(), params);
+        // the score is that of the whole model: the loss the fit reported last, or
+        // lower (the loss of an iteration is taken before its step)
+        let on_validation = model.score(&test).unwrap();
+        assert!(on_validation <= *model.val_loss().last().unwrap());
+        assert!(on_validation < model.val_loss()[0] - 0.05);
         assert_eq!(model.predict_params_at(&test, 1000).unwrap(), params);
         let start = model.predict_params_at(&test, 0).unwrap();
         assert!(start.len() == params.len() && start[0] == start[2] && start[1] == start[3]);

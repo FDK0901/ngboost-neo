@@ -199,7 +199,7 @@ libngboost:
 | Reference change | Here |
 |---|---|
 | `Gamma`: the gradient by `log(alpha)` takes `log(beta) + log(Y)`, not `log(1e-10 + beta * Y)` | `GammaLog` in `src/dist/rows.h`. With float32 targets NumPy takes `log(Y)` in float32, so the exact mode leaves such fits to the Python class. |
-| Censored `LogScore` of `Exponential` and `LogNormal`: `logsf` in place of `log(1 - cdf + eps)`; the LogNormal gradient from `exp(logpdf - logsf)` | `ExponLogsf`, `LognormLogsf`, `NormLogsf` transcribe SciPy's `logsf` with its masks. They need `scipy.special.log_ndtr`: SciPy's own code on the CPU, the same algorithm on the GPUs (within 1e-13 of it). |
+| Censored `LogScore` of `Exponential` and `LogNormal`: `logsf` in place of `log(1 - cdf + eps)`; the LogNormal gradient from `exp(logpdf - logsf)` | `ExponLogsf`, `LognormLogsf`, `NormLogsf` transcribe SciPy's `logsf` with its masks. They need `scipy.special.log_ndtr`: SciPy's own code on the CPU, the same algorithm on the GPUs (within 1e-10 of it; 1e-13 but for arguments beyond 37, where the result is below 1e-300). |
 | `NormalFixedMean.fit`: the scale around 0, returned as its logarithm, with an optional `sample_weight` | The class, and the library's starting fit (`src/dist/start.cc`). |
 | `max_iter=0` gives the starting distribution; staged predictions return an empty list | `pred_param`, `pred_dist`, `predict`, `predict_proba`, the staged methods. In libngboost `max_iter` has the reference's meaning too: 0 is the starting distribution, a negative number all iterations (0 meant all before). |
 | Staged predictions check their input as `predict` does (lists, DataFrames, sparse) | The same call to `check_array`. |
@@ -246,8 +246,9 @@ metrics for the four sampled distributions and its NegativeBinomial forms
 
 Verified platforms: macOS arm64 (Apple M5); Linux x86-64 with AVX2 (two machines)
 and with AVX-512 (a Sapphire Rapids cloud machine, and Skylake-X under the
-emulator); Linux aarch64 (a Neoverse N1 cloud machine, and a container on the
-Apple machine). On each the whole of `tests/parity` passes. `tools/cloud_vm.sh`
+emulator); Linux aarch64 (a container on the Apple machine; a Neoverse N1 cloud
+machine for the reference's earlier commit, not again for 0.7.1). On each the
+whole of `tests/parity` passes. `tools/cloud_vm.sh`
 and `tools/linux_selftest.sh` rerun it on cloud machines.
 
 On Linux aarch64 the build needs GCC 14 or later, or Clang. Older GCC reads

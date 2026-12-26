@@ -236,3 +236,35 @@ def test_best_val_loss_itr_is_an_index():
     assert same(ref.pred_param(X[100:], best + 1), neo.pred_param(X[100:], best + 1))
     loss = -neo.pred_dist(X[100:], max_iter=best + 1).logpdf(Y[100:]).mean()
     np.testing.assert_allclose(loss, neo.evals_result["val"]["LOGSCORE"][best])
+
+
+TYPES = (bool, np.int8, np.uint8, np.int16, np.uint16, np.int32, np.uint32, np.int64, np.uint64, np.float16, np.float32)
+TYPED = [(n, "LogScore") for n in ("Normal", "NormalFixedMean", "Laplace", "T", "Cauchy", "LogNormal", "Exponential", "Gamma",
+                                   "Weibull", "HalfNormal", "Poisson", "NegativeBinomial")]
+TYPED += [(n, "CRPScore") for n in ("Normal", "NormalFixedMean", "Laplace", "LogNormal", "Exponential")]
+
+
+@pytest.mark.parametrize("name,score", TYPED, ids=[f"{n}-{s}" for n, s in TYPED])
+def test_targets_of_every_number_type(name, score):
+    """NumPy computes a function of the targets alone in a type that follows theirs:
+    np.log(Y) of Gamma's gradient (since 0.7.1) is float16 for 8-bit integers and
+    float32 for 16-bit ones, and HalfNormal's Y**2 wraps around in small integers.
+    Whatever the type, the fit is the reference's."""
+    rng = np.random.RandomState(0)
+    X = rng.randn(160, 4)
+    base = np.clip(np.round(np.exp(1.5 + 0.5 * X[:, 0] + 0.4 * rng.randn(160))), 1, 100)
+    for t in TYPES:
+        if t is bool and name in ("Gamma", "LogNormal", "Weibull", "Exponential"):
+            continue  # these need targets above 0
+        for factor in (1, 3) if t is not bool else (1,):
+            y = (base * factor).astype(t) if t is not bool else base > 4
+
+            def fit(lib):
+                np.random.seed(0)
+                m = lib.NGBRegressor(Dist=getattr(lib.distns, name), Score=getattr(lib.scores, score), n_estimators=4,
+                                     verbose=False, random_state=1).fit(X[:120], y[:120], X_val=X[120:], Y_val=y[120:])
+                return m.pred_param(X).tobytes(), repr(m.evals_result)
+
+            (r, r_warn), (n, n_warn) = both(fit)
+            assert r == n, (np.dtype(t), factor)
+            assert r_warn == n_warn, (np.dtype(t), factor)

@@ -148,9 +148,11 @@ def log_ndtr_matches():
     if _LOG_NDTR_MATCH is None:
         import scipy.special as sc  # pylint: disable=import-outside-toplevel
 
+        # (many points: where a compiler changes it, about one value in 4,000 differs)
         rng = np.random.RandomState(20261227)
-        x = np.concatenate([rng.randn(4096) * 3, rng.uniform(-40, 40, 4096), -np.exp(rng.uniform(0, 12, 4096)),
-                            rng.randn(4096) * 1e-6, [0.0, -0.0, 1.0, -1.0, np.inf, -np.inf, np.nan, 1e300, -1e300]])
+        n = 400000
+        x = np.concatenate([rng.randn(n) * 3, rng.uniform(-40, 40, n), rng.randn(n) * 1e-6, -np.exp(rng.uniform(0, 12, 4096)),
+                            [0.0, -0.0, 1.0, -1.0, np.inf, -np.inf, np.nan, 1e300, -1e300]])
         with warnings.catch_warnings(), np.errstate(all="ignore"):
             warnings.simplefilter("ignore")
             got = np.asarray(_core.special_apply("log_ndtr", np.ascontiguousarray(x), None))
@@ -281,11 +283,15 @@ def native_targets(est, spec, Y, training=True):
         if Y.size and (Y.min() < 0 or Y.max() >= n_classes):
             return None
         return {"label": np.ascontiguousarray(Y, dtype=np.int64)}
+    # A kernel computes in float64. Where NumPy computes with the targets alone, it
+    # computes in a type that follows theirs (float32 for float32 and 16-bit integers,
+    # float16 for 8-bit ones; integer squares wrap around): the exact mode then
+    # leaves the targets to the class.
+    if spec["exact"] and spec["dist"] in _TARGET_FUNCTIONS and _function_dtype(Y.dtype) != np.float64:
+        return None
+    if spec["exact"] and spec["dist"] == "HalfNormal" and not _squares_fit(Y):
+        return None
     if Y.dtype == np.float32:
-        # A kernel computes in float64. Where NumPy would compute with the targets
-        # alone in float32, the exact mode has to leave them to the class.
-        if spec["exact"] and spec["dist"] in _FLOAT32_CLASSES:
-            return None
         if training and spec["exact"] and spec["dist"] == "HalfNormal":
             spec["param"] = 32.0
     elif not _exact_real(Y) or (spec["sampled"] and Y.dtype.kind in "ub"):
@@ -299,9 +305,28 @@ def native_targets(est, spec, Y, training=True):
     return {"y": np.ascontiguousarray(Y, dtype=np.float64)}
 
 
-# np.log(y) and scipy.special.gamma(y) of the generated code, in float32; np.log(Y)
-# in Gamma's gradient (since the reference's 0.7.1)
-_FLOAT32_CLASSES = frozenset(("Beta", "LogitNormal", "NegativeBinomial", "BetaBinomial", "BetaBinomialEstN", "Gamma"))
+# Classes that apply a function to the targets alone: np.log(y) and
+# scipy.special.gamma(y) of the generated code, np.log(Y) in Gamma's gradient (since
+# the reference's 0.7.1).
+_TARGET_FUNCTIONS = frozenset(("Beta", "LogitNormal", "NegativeBinomial", "BetaBinomial", "BetaBinomialEstN", "Gamma"))
+
+
+def _function_dtype(dtype):
+    """The type NumPy gives a function such as np.log applied to an array of dtype."""
+    try:
+        with np.errstate(all="ignore"):
+            return np.log(np.ones(1, dtype=dtype)).dtype
+    except (TypeError, ValueError):
+        return None
+
+
+def _squares_fit(Y):
+    """Whether Y**2 is the mathematical square: integers square in their own type
+    and wrap around (HalfNormal's gradient squares the targets)."""
+    if Y.dtype.kind not in "iu" or Y.size == 0:
+        return True
+    limit = int(np.iinfo(Y.dtype).max)
+    return int(np.max(np.abs(Y.astype(np.int64, copy=False) if Y.dtype != np.uint64 else Y))) ** 2 <= limit
 
 
 def _exact_real(Y):

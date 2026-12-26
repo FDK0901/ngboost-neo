@@ -166,6 +166,28 @@ def test_survival_on_device(device, dist, score):
     assert_same_model(dev, cpu, X)
 
 
+@pytest.mark.parametrize("dist", ["LogNormal", "Exponential"])
+def test_censored_far_in_the_tail_on_device(device, dist):
+    """A few rows censored far beyond everything else: their score is logsf (the
+    reference since 0.7.1), which for LogNormal is log_ndtr more than 8.5 standard
+    deviations out, where the device computes erfcx by its asymptotic series."""
+    _require(device)
+    X, t, rng = _data("positive", missing=False)
+    c = np.exp(rng.randn(len(t)) * 0.8 + 0.6)
+    T, E = np.minimum(t, c), (t <= c).astype(int)
+    far = rng.choice(len(T), 12, replace=False)
+    T[far], E[far] = T[far] * np.exp(12.0), 0
+    kw = dict(COMMON, Dist=_dist(dist), Score=NS.LogScore)
+    dev = ngboost_neo.NGBSurvival(device=device, **kw).fit(X, T, E)
+    cpu = ngboost_neo.NGBSurvival(device="cpu", **kw).fit(X, T, E)
+    if dist == "LogNormal":
+        mu, log_sigma = cpu.init_params
+        assert ((np.log(T[far]) - mu) / np.exp(log_sigma)).min() > 8.5
+        z = (np.log(T[far]) - cpu.pred_param(X)[far, 0]) / np.exp(cpu.pred_param(X)[far, 1])
+        assert np.isfinite(z).all()
+    assert_same_model(dev, cpu, X)
+
+
 @pytest.mark.parametrize("variant", ["weighted", "col_sample", "validation", "plain_gradient", "partial_fit"])
 def test_gamma_variants_on_device(device, variant):
     """The options of a fit, on a distribution with a full (non-diagonal) metric."""

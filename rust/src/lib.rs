@@ -705,7 +705,7 @@ impl Model {
     pub fn score(&self, data: &Dataset) -> Result<f64> {
         let mut out = 0.0;
         self.custom
-            .check(unsafe { ffi::ngb_model_score(self.raw(), (data.0).0, 0, &mut out) })?;
+            .check(unsafe { ffi::ngb_model_score(self.raw(), (data.0).0, -1, &mut out) })?;
         Ok(out)
     }
     /// The importance of each feature, for each parameter in turn.
