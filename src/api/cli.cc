@@ -191,17 +191,23 @@ struct Columns {
   bool target_by_default = false;
 };
 
+// --rows A:B
+void RowRange(const std::string& text, std::int64_t rows, std::int64_t* a, std::int64_t* b) {
+  if (text.empty()) return;
+  long long first = 0, end = 0;
+  if (std::sscanf(text.c_str(), "%lld:%lld", &first, &end) != 2 || first < 0 || end > rows || first >= end)
+    Fail("--rows is A:B, inside the data");
+  *a = first;
+  *b = end;
+}
+
 // y = 2 x0 + sin(3 x1) + noise whose spread grows with x2
 Data Synthetic(const std::string& spec, const Columns& c) {
-  std::int64_t rows = 0, features = 0, seed = 0, a = 0, b = -1;
-  if (std::sscanf(spec.c_str(), "%lld,%lld,%lld", static_cast<long long*>(&rows), static_cast<long long*>(&features),
-                  static_cast<long long*>(&seed)) != 3 ||
-      rows < 1 || features < 3)
+  long long rows = 0, features = 0, seed = 0;
+  if (std::sscanf(spec.c_str(), "%lld,%lld,%lld", &rows, &features, &seed) != 3 || rows < 1 || features < 3)
     Fail("synthetic data is synthetic:ROWS,FEATURES,SEED with at least 3 features");
-  if (!c.rows.empty() && std::sscanf(c.rows.c_str(), "%lld:%lld", static_cast<long long*>(&a), static_cast<long long*>(&b)) != 2)
-    Fail("--rows is A:B");
-  if (c.rows.empty()) b = rows;
-  if (a < 0 || b > rows || a >= b) Fail("--rows is outside the data");
+  std::int64_t a = 0, b = rows;
+  RowRange(c.rows, rows, &a, &b);
   Data d;
   d.rows = b - a;
   d.features = features;
@@ -236,9 +242,7 @@ Data Read(const std::string& source, const Columns& c) {
   const Table t = EndsWith(source, ".npy") ? ReadNpy(source) : ReadCsv(source);
   if (t.rows < 1) Fail(source + " has no rows");
   std::int64_t a = 0, b = t.rows;
-  if (!c.rows.empty() && (std::sscanf(c.rows.c_str(), "%lld:%lld", static_cast<long long*>(&a), static_cast<long long*>(&b)) != 2 ||
-                          a < 0 || b > t.rows || a >= b))
-    Fail("--rows is A:B, inside the data");
+  RowRange(c.rows, t.rows, &a, &b);
   const std::int64_t target = !c.target.empty() ? Column(t, c.target) : (c.target_by_default ? t.cols - 1 : -1);
   const std::int64_t weight = c.weight.empty() ? -1 : Column(t, c.weight);
   const std::int64_t event = c.event.empty() ? -1 : Column(t, c.event);
