@@ -978,7 +978,7 @@ NB_MODULE(_core, m) {
   m.def(
       "kernel_eval",
       [](const std::string& dist, const std::string& score, bool censored, intp size, double param,
-         F64Matrix params, nb::dict targets, const std::string& what) -> nb::object {
+         F64Matrix params, nb::dict targets, const std::string& what_in) -> nb::object {
         ngb::KernelSpec ks{dist, score, censored, size, param};
         auto kernel = ngb::MakeKernel(ks);
         if (!kernel) throw nb::value_error("no native kernel for this distribution and score");
@@ -991,6 +991,12 @@ NB_MODULE(_core, m) {
         t.label = st.label;
         t.event = st.event;
         t.y_dim = st.y_dim;
+        // "stable_score", "stable_d_score": what histogram mode computes
+        std::string what = what_in;
+        if (what.compare(0, 7, "stable_") == 0) {
+          kernel->UseStableForms();
+          what = what.substr(7);
+        }
         if (what == "score") {
           std::vector<double> out(static_cast<size_t>(n));
           kernel->Score(params.data(), t, n, out.data());

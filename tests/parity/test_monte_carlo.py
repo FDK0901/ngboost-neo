@@ -204,6 +204,57 @@ def test_negative_binomial_metric_against_its_closed_form_part():
     assert computed >= 40
 
 
+def test_negative_binomial_stable_forms():
+    """Histogram mode computes the negative binomial's score and gradient in forms
+    that keep their digits for any size n; the reference's own are differences of
+    terms that grow with n (the exact mode keeps those, bit for bit). Both against
+    arithmetic with 700 digits."""
+    mp = pytest.importorskip("mpmath")
+
+    def evaluate(prefix, p, y):
+        t = {"y": np.array([y])}
+        s = _core.kernel_eval("NegativeBinomial", "LogScore", False, 0, 0.0, p, t, prefix + "score")[0]
+        return s, _core.kernel_eval("NegativeBinomial", "LogScore", False, 0, 0.0, p, t, prefix + "d_score")[0]
+
+    reference_fails = 0
+    with mp.workdps(700):
+        for mu in (1e-3, 0.3, 3.2, 40.5, 1000.0, 2e5):
+            for n in (1e-4, 0.02, 0.7, 5.0, 63.0, 65.0, 900.0, 9999.0, 10001.0, 1e5, 3e6, 1e8, 1e11, 1e15, 1e20, 1e60, 1e303):
+                for y in (0.0, 1.0, 7.0, 60.0, 150.0):
+                    p = np.array([[np.log(mu), np.log(n)]])
+                    m, s, c = (mp.mpf(float(v)) for v in (np.exp(p[0, 0]), np.exp(p[0, 1]), y))  # as the kernel sees them
+                    score = -c * mp.log(m / (s + m)) - s * mp.log(s / (s + m)) + mp.loggamma(c + 1) + mp.loggamma(s) - mp.loggamma(c + s)
+                    g_mu = s * (m - c) / (s + m)
+                    g_n = s * ((c - m) / (s + m) - mp.log(s / (s + m)) + mp.digamma(s) - mp.digamma(c + s))
+                    got, grad = evaluate("stable_", p, y)
+                    assert abs(got - float(score)) <= 1e-9 * max(1.0, abs(float(score))), (mu, n, y)
+                    assert abs(grad[0] - float(g_mu)) <= 1e-12 * abs(float(g_mu)) + 1e-300, (mu, n, y)
+                    assert abs(grad[1] - float(g_n)) <= 2e-8 * abs(float(g_n)) + 1e-13, (mu, n, y)
+                    old = evaluate("", p, y)[1]
+                    reference_fails += abs(old[1] - float(g_n)) > 0.5 * abs(float(g_n)) + 1e-9
+    assert reference_fails > 50  # what the stable forms are for
+
+
+def test_negative_binomial_long_fit():
+    """With the reference's forms this fit ended with "The fit diverged" at
+    iteration 114: rows that look like Poisson counts go to sizes beyond 1e40,
+    where the gradient by the size was rounding noise times the size."""
+    import ngboost_neo
+    import ngboost_neo.distns as ND
+
+    X, y = problem("NegativeBinomial", 3000)
+    m = ngboost_neo.NGBRegressor(Dist=ND.NegativeBinomial, n_estimators=300, learning_rate=0.05, verbose=False, random_state=0,
+                                 tree_method="hist").fit(X[:2000], y[:2000])
+    assert len(m.scalings) == 300
+    params = m.pred_param(X)
+    assert np.isfinite(params).all() and params[:, 1].max() > 40 and np.abs(params[:, 0]).max() < 10
+    losses = np.array(m.evals_result["train"]["LOGSCORE"])
+    # (once no step along a tree lowers the loss, the reference's line search ends on
+    # its tolerance with a step that raises it by parts in 1e8: the fit stays where it is)
+    assert np.isfinite(losses).all() and losses[-1] < losses[0] - 0.05 and losses[-1] < losses.min() + 1e-4
+    assert m.score(X[2000:], y[2000:]) > -1.90
+
+
 def test_beta_binomial_metric_for_many_trials():
     """With many trials and large alpha and beta the weights are those of a binomial
     distribution. Against the sum over every count. (The numbers of trials have a

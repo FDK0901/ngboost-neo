@@ -43,6 +43,10 @@ class DistKernel {
   // True when the metric is the average over sampled gradients: Metric() cannot
   // be called then, and Sample() supplies the draws.
   virtual bool monte_carlo() const { return false; }
+  // Called where bits do not have to be the reference's (histogram mode): a
+  // kernel whose reference formulas lose their digits somewhere switches to
+  // forms of the same functions that keep them.
+  virtual void UseStableForms() {}
   // The metric those samples estimate, computed exactly (dist/rows.h). False if
   // it was not, for some row.
   virtual bool ExpectedMetric(const double* /*params*/, intp /*n*/, double* /*out*/) const { return false; }

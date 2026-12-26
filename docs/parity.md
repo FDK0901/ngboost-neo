@@ -129,7 +129,7 @@ sampled column is the exact mode over several seeds, mean and deviation):
 | LogitNormal | 1.112 | 1.053 ± 0.011 | 0.679 | 0.824 ± 0.014 |
 | BetaBinomial | -0.595 | -0.607 ± 0.024 | -0.613 | -0.657 ± 0.072 |
 | BetaBinomialEstN | -2.512 | -2.543 ± 0.020 | -2.493 | one of three fits puts zero probability on a held-out count |
-| NegativeBinomial | -1.882 | -1.884 ± 0.014 | stops with an error at iteration 114 | one of six fits raises, another returns absurd parameters |
+| NegativeBinomial | -1.873 | -1.884 ± 0.014 | -1.866 | one of six fits raises, another returns absurd parameters |
 
 - After 40 iterations LogitNormal is clearly ahead with the exact metric; the
   other three are within the spread of the sampled fits.
@@ -142,15 +142,26 @@ sampled column is the exact mode over several seeds, mean and deviation):
   `alpha / (alpha + beta)`: its metric has rank one. The exact metric adds 1e-8
   to the diagonal, as every metric here does, which leaves a solve with 8
   digits; a CPU and a GPU agree to that and not to 1e-10 as elsewhere.
-- NegativeBinomial diverges in long fits, in the reference and in both modes
-  here: rows that look like Poisson counts are driven to ever larger sizes
-  (`log n` beyond 100 within 40 iterations), where the reference's formula for
-  the gradient by `log n` (a product of `n` and a difference of terms of size
-  `log n`) has no correct digit left. After 100 iterations the two modes still
-  agree (-1.879 and -1.886 ± 0.018). Histogram mode then reports "The fit
-  diverged"; a sampled fit raises or goes on with parameters beyond 1e300.
-  Use early stopping or fewer iterations; a gradient that keeps its digits for
-  large sizes would remove this in histogram mode and is not implemented.
+- NegativeBinomial in histogram mode computes its score and gradient in other
+  forms of the same functions (`NegativeBinomialLog` in `src/dist/rows.h`).
+  The natural gradient drives rows that look like Poisson counts to ever larger
+  sizes (`log n` beyond 100 within 40 iterations), and there the reference's
+  forms have no correct digit left: the gradient by `log n` is `n` times a
+  difference of terms of the size of `log n`, the score a difference of terms
+  of the size of `n log n`. Against arithmetic with 700 digits the reference's
+  gradient is off by 6 % at `n` = 1e4, by its whole size from 1e5, and by a
+  factor of 1e7 at 1e11; its score by 2.4 at 1e15. The forms used here hold
+  2e-8 of the gradient and 1e-9 of the score for every size up to 1e303
+  (`test_negative_binomial_stable_forms`). With the reference's forms the
+  histogram fit above ended with "The fit diverged" at iteration 114, as
+  sampled fits do sooner or later (they raise, or go on with parameters beyond
+  1e300); with these it runs 1,000 iterations (-1.860 held-out).
+- What remains is the line search: after about 60 iterations of that fit no
+  step along the trees lowers the loss any more, because a few rows whose size
+  is barely identified have natural gradients in the thousands and dominate
+  the leaves they are in. The step scale falls to 4e-6 and the fit stays where
+  it is, with the reference's line search as with this one. The exact mode
+  keeps the reference's forms, bit for bit, and so its divergence.
 
 ## The tree options in histogram mode
 

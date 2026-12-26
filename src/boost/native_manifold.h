@@ -57,7 +57,9 @@ class NativeManifold final : public Manifold {
  public:
   // exact: reproduce NumPy's linear algebra bit for bit (see SolveRows).
   NativeManifold(std::unique_ptr<DistKernel> kernel, int n_threads, bool exact = true)
-      : kernel_(std::move(kernel)), n_threads_(n_threads), exact_(exact) {}
+      : kernel_(std::move(kernel)), n_threads_(n_threads), exact_(exact) {
+    if (!exact_) kernel_->UseStableForms();
+  }
 
   void SetTargets(int token, const TargetStore& t);
 

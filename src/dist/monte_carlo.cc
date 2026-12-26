@@ -119,6 +119,7 @@ class BetaBinomialKernel final : public MonteCarloKernel {
 class NegativeBinomialKernel final : public MonteCarloKernel {
  public:
   NegativeBinomialKernel() : MonteCarloKernel(2) {}
+  void UseStableForms() override { stable_ = true; }
   bool ExpectedMetric(const double* p, intp n, double* out) const override {
     return Expected(rows::NegativeBinomialLog<HostMath>(), p, n, out);
   }
@@ -140,14 +141,22 @@ class NegativeBinomialKernel final : public MonteCarloKernel {
  protected:
   double ScoreRow(const double* p, double y) const override {
     const double mu = Param(p[0]), n = Param(p[1]);
+    if (stable_) return rows::NegativeBinomialLog<HostMath>().Nll(mu, n, y);
     return -y * Log(mu / (n + mu)) - n * Log(n / (n + mu)) + Log(special::gamma(y + 1)) + gammaln(n) - gammaln(y + n);
   }
   void DScoreRow(const double* p, double y, double* out) const override {
     const double mu = Param(p[0]), n = Param(p[1]);
+    if (stable_) {
+      rows::NegativeBinomialLog<HostMath>().Gradient(mu, n, n < 64.0 ? digamma(n) : 0.0, y, out);
+      return;
+    }
     out[0] = mu * (-y * (n + mu) * (-mu / ((n + mu) * (n + mu)) + 1.0 / (n + mu)) / mu + n / (n + mu));
     out[1] = n * (y / (n + mu) - (n + mu) * (-n / ((n + mu) * (n + mu)) + 1.0 / (n + mu)) - Log(n / (n + mu)) +
                   digamma(n) - digamma(y + n));
   }
+
+ private:
+  bool stable_ = false;
 };
 
 // params = (mu, log sigma), y in (0, 1)

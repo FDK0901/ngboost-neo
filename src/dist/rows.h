@@ -960,6 +960,20 @@ NGB_HD inline double LogGammaDiff(double x, double d) {
   const double ix = 1 / x, iz = 1 / z;
   return (x - 0.5) * M::Log1p(d / x) + d * (M::Log(z) - 1) + (iz - ix) / 12 - (iz * iz * iz - ix * ix * ix) / 360;
 }
+// psi(x + d) - psi(x) for x > 0 and x + d > 0, from the asymptotic series term by
+// term for large arguments. psi_x is psi(x), which is only read for x < 64.
+template <class M>
+NGB_HD inline double DigammaDiff(double x, double d, double psi_x) {
+  const double z = x + d;
+  if (x < 64.0) return M::digamma(z) - psi_x;
+  if (z < 64.0) return M::digamma(z) - M::digamma(x);
+  const double a = 1 / x, b = 1 / z;
+  const double e1 = -d * a * b;          // 1/z - 1/x
+  const double e2 = e1 * (a + b);        // 1/z^2 - 1/x^2
+  const double e4 = e2 * (a * a + b * b);
+  const double e6 = e2 * (a * a * a * a + a * a * b * b + b * b * b * b);
+  return M::Log1p(d / x) - e1 / 2 - e2 / 12 + e4 / 120 - e6 / 252;
+}
 // Counts beyond this are not summed: the weights lose their digits.
 NGB_HD inline double MaxMetricCount() { return 1e9; }
 NGB_HD inline double MetricNode(double first, double h, int which) {
@@ -1078,23 +1092,45 @@ struct BetaBinomialLog {
 };
 
 // ---- NegativeBinomial: params = (log mu, log n) ---------------------------------
+// The score and its gradient are the reference's functions, in other forms. The
+// reference's own lose their digits as n grows:
+//   score      -y log(mu / (n + mu)) - n log(n / (n + mu)) + log(gamma(y + 1)) + lgamma(n) - lgamma(y + n)
+//   gradient   by log(n): n ((y - mu) / (n + mu) - log(n / (n + mu)) + psi(n) - psi(y + n))
+// are differences of terms of the size of n log(n) and of log(n), whose result
+// falls like 1 / n. Rows that look like Poisson counts are sent to large n by
+// the natural gradient, and from there, with those forms, anywhere.
 template <class M>
 struct NegativeBinomialLog {
   enum { kMaxK = 2 };
   NGB_HD int n_params() const { return 2; }
-  NGB_HD double Score(const double* p, const RowT& t) const {
-    const double mu = LogParam<M>(p[0]), n = LogParam<M>(p[1]), y = t.y;
-    return FiniteScore(-y * M::Log(mu / (n + mu)) - n * M::Log(n / (n + mu)) + LogOfGamma<M>(y + 1) + M::gammaln(n) -
-                       M::gammaln(y + n));
+  NGB_HD double Nll(double mu, double n, double y) const {
+    const double rest = n * M::Log1p(mu / n) + LogOfGamma<M>(y + 1);
+    if (n < 1e4) return -y * (M::Log(mu) - M::Log(n + mu)) + rest - (M::gammaln(y + n) - M::gammaln(n));
+    // y log(n + mu) - (lgamma(n + y) - lgamma(n)), the difference from Stirling's series
+    const double z = n + y, in = 1 / n, iz = 1 / z;
+    return -y * M::Log(mu) + y * M::Log1p((mu - y) / z) + (y - (n - 0.5) * M::Log1p(y / n)) - (iz - in) / 12 +
+           (iz * iz * iz - in * in * in) / 360 + rest;
   }
-  NGB_HD void Gradient(double mu, double n, double log_ratio, double psi_n, double y, double psi_yn, double* g) const {
-    g[0] = FiniteGrad(mu * (-y * (n + mu) * (-mu / ((n + mu) * (n + mu)) + 1.0 / (n + mu)) / mu + n / (n + mu)));
-    g[1] = FiniteGrad(n * (y / (n + mu) - (n + mu) * (-n / ((n + mu) * (n + mu)) + 1.0 / (n + mu)) - log_ratio + psi_n -
-                           psi_yn));
+  NGB_HD double Score(const double* p, const RowT& t) const {
+    return FiniteScore(Nll(LogParam<M>(p[0]), LogParam<M>(p[1]), t.y));
+  }
+  // The gradient at the count y; psi_n is psi(n), read for n < 64 only.
+  NGB_HD void Gradient(double mu, double n, double psi_n, double y, double* g) const {
+    g[0] = FiniteGrad((mu - y) / (1 + mu / n));
+    const double larger = y > mu ? y : mu;
+    if (n >= 1e5 * (larger > 1 ? larger : 1)) {
+      // the first two terms of the expansion in 1 / n; the next is smaller by (larger / n)^2
+      const double d = y - mu;
+      const double c2 = (d * d - y) / 2;
+      const double c3 = d * mu * mu + mu * mu * mu / 3 - y * y * y / 3 + y * y / 2 - y / 6;
+      g[1] = FiniteGrad((c2 + c3 / n) / n);
+    } else {
+      g[1] = FiniteGrad(n * ((y - mu) / (n + mu) + M::Log1p(mu / n) - DigammaDiff<M>(n, y, psi_n)));
+    }
   }
   NGB_HD void DScore(const double* p, const RowT& t, double* out) const {
     const double mu = LogParam<M>(p[0]), n = LogParam<M>(p[1]);
-    Gradient(mu, n, M::Log(n / (n + mu)), M::digamma(n), t.y, M::digamma(t.y + n), out);
+    Gradient(mu, n, n < 64.0 ? M::digamma(n) : 0.0, t.y, out);
   }
   // The counts have the weights of a negative binomial with the size and mean the
   // class samples with:
@@ -1117,7 +1153,7 @@ struct NegativeBinomialLog {
     if (!(hi < MaxMetricCount()) || !IsFinite(size + mean)) return;
     const double slope = M::Log(mean) - M::Log(size + mean);
     const double at = floor(mean);  // the weights are taken relative to this count
-    const double log_ratio = M::Log(n / (n + mu)), psi_n = M::digamma(n);
+    const double psi_n = n < 64.0 ? M::digamma(n) : 0.0;
     double total = 0.0, g[2];
     int blocks = 0;
     for (double first = lo; first <= hi;) {
@@ -1132,7 +1168,7 @@ struct NegativeBinomialLog {
         const double d = y - at;
         const double w = (h == 1.0 ? 1.0 : h / 2) *
                          M::Exp(LogGammaDiff<M>(at + size, d) - LogGammaDiff<M>(at + 1, d) + d * slope);
-        Gradient(mu, n, log_ratio, psi_n, y, M::digamma(y + n), g);
+        Gradient(mu, n, psi_n, y, g);
         m[0] += w * g[0] * g[0];
         m[1] += w * g[0] * g[1];
         m[3] += w * g[1] * g[1];
@@ -1140,14 +1176,14 @@ struct NegativeBinomialLog {
       }
       first += h;
     }
-    if (!(total > 0) || !IsFinite(total)) {
+    if (!(total > 0) || !IsFinite(total) || !IsFinite(m[0]) || !IsFinite(m[1]) || !IsFinite(m[3])) {
       for (int q = 0; q < 4; q++) m[q] = 0.0;
       return;
     }
-    m[0] = FiniteMetric(m[0] / total) + 1e-8;
-    m[1] = FiniteMetric(m[1] / total);
+    m[0] = m[0] / total + 1e-8;
+    m[1] = m[1] / total;
     m[2] = m[1];
-    m[3] = FiniteMetric(m[3] / total) + 1e-8;
+    m[3] = m[3] / total + 1e-8;
   }
 };
 
