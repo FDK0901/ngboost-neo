@@ -87,6 +87,40 @@ ngb::Tree TreeFromBytes(const nb::bytes& nodes, const nb::bytes& values, intp ma
   return t;
 }
 
+// The categories of a tree as Python sees them: None, or for every feature (the
+// float32 values as bytes, whether missing values were seen).
+nb::object CategoriesObject(const ngb::Tree& t) {
+  if (t.categories.empty()) return nb::none();
+  nb::list out;
+  for (size_t j = 0; j < t.categories.size(); j++) {
+    const std::vector<float>& c = t.categories[j];
+    const bool has_nan = j < t.category_has_nan.size() && t.category_has_nan[j] != 0;
+    out.append(nb::make_tuple(nb::bytes(reinterpret_cast<const char*>(c.data()), c.size() * sizeof(float)), has_nan));
+  }
+  return out;
+}
+void SetCategories(ngb::Tree* t, nb::handle categories) {
+  if (categories.is_none()) return;
+  nb::list all = nb::cast<nb::list>(categories);
+  if (static_cast<intp>(nb::len(all)) != t->n_features) throw nb::value_error("one entry per feature is needed");
+  t->categories.resize(static_cast<size_t>(t->n_features));
+  t->category_has_nan.assign(static_cast<size_t>(t->n_features), 0);
+  size_t j = 0;
+  for (nb::handle h : all) {
+    nb::tuple entry = nb::cast<nb::tuple>(h);
+    nb::bytes values = nb::cast<nb::bytes>(entry[0]);
+    t->categories[j].resize(values.size() / sizeof(float));
+    std::memcpy(t->categories[j].data(), values.c_str(), t->categories[j].size() * sizeof(float));
+    t->category_has_nan[j] = nb::cast<bool>(entry[1]) ? 1 : 0;
+    j++;
+  }
+  // a categorical split needs the categories of its feature
+  for (const ngb::TreeNode& node : t->nodes)
+    if (node.left_child != ngb::kTreeLeaf && node.split_kind > ngb::kSplitNumeric &&
+        (node.feature < 0 || node.feature >= t->n_features))
+      throw nb::value_error("a categorical split refers to a feature the tree does not have");
+}
+
 // ---- datasets ---------------------------------------------------------------
 
 struct PyDataset {
@@ -286,6 +320,8 @@ ngb::ExactTreeSpec TreeSpecFromDict(const nb::dict& d) {
   s.ccp_alpha = GetOr<double>(d, "ccp_alpha", 0.0);
   if (d.contains("monotonic_cst"))
     for (nb::handle v : nb::list(d["monotonic_cst"])) s.monotonic.push_back(static_cast<std::int8_t>(nb::cast<int>(v)));
+  if (d.contains("categorical"))
+    for (nb::handle v : nb::list(d["categorical"])) s.categorical.push_back(nb::cast<bool>(v) ? 1 : 0);
   return s;
 }
 
@@ -330,7 +366,7 @@ nb::list IterationLearners(const ngb::IterationRecord& it) {
   nb::list out;
   for (const auto& l : it.learners) {
     if (const ngb::Tree* t = l->tree()) {
-      out.append(nb::make_tuple("tree", NodesBytes(*t), ValuesBytes(*t), t->max_depth, t->n_features));
+      out.append(nb::make_tuple("tree", NodesBytes(*t), ValuesBytes(*t), t->max_depth, t->n_features, CategoriesObject(*t)));
     } else {
       out.append(nb::make_tuple("py", l->py_handle()));
     }
@@ -495,6 +531,21 @@ NB_MODULE(_core, m) {
            [](PyModel& self, size_t n) {
              if (n < self.model.iterations.size()) self.model.iterations.resize(n);
            })
+      // The columns of the data that some tree treats as categorical.
+      .def("categorical_columns",
+           [](const PyModel& self) {
+             std::vector<intp> out;
+             for (const ngb::IterationRecord& it : self.model.iterations)
+               for (const auto& l : it.learners) {
+                 const ngb::Tree* t = l->tree();
+                 if (t == nullptr) continue;
+                 for (size_t j = 0; j < t->categories.size() && j < it.col_idx.size(); j++)
+                   if (!t->categories[j].empty() || t->category_has_nan[j]) out.push_back(it.col_idx[j]);
+               }
+             std::sort(out.begin(), out.end());
+             out.erase(std::unique(out.begin(), out.end()), out.end());
+             return out;
+           })
       .def("append_iteration",
            [](PyModel& self, double scale, bool scale_is_int, I64Vector col_idx, nb::list learners) {
              ngb::IterationRecord rec;
@@ -505,9 +556,13 @@ NB_MODULE(_core, m) {
                nb::tuple t = nb::cast<nb::tuple>(h);
                std::string kind = nb::cast<std::string>(t[0]);
                if (kind == "tree") {
-                 rec.learners.push_back(std::make_unique<ngb::FittedTree>(
-                     TreeFromBytes(nb::cast<nb::bytes>(t[1]), nb::cast<nb::bytes>(t[2]),
-                                   nb::cast<intp>(t[3]), nb::cast<intp>(t[4]))));
+                 ngb::Tree tree = TreeFromBytes(nb::cast<nb::bytes>(t[1]), nb::cast<nb::bytes>(t[2]),
+                                                nb::cast<intp>(t[3]), nb::cast<intp>(t[4]));
+                 if (nb::len(t) > 5) SetCategories(&tree, t[5]);
+                 for (const ngb::TreeNode& node : tree.nodes)
+                   if (node.split_kind > ngb::kSplitNumeric && tree.categories.empty())
+                     throw nb::value_error("a tree with categorical splits needs its categories");
+                 rec.learners.push_back(std::make_unique<ngb::FittedTree>(std::move(tree)));
                } else {
                  rec.learners.push_back(std::make_unique<PyFittedLearner>(nb::cast<std::int64_t>(t[1])));
                }
@@ -1149,7 +1204,10 @@ NB_MODULE(_core, m) {
     batch.missing_mask = fm.any_nan ? fm.col_has_nan.data() : nullptr;
     ngb::ExactTreeLearner learner(TreeSpecFromDict(spec));
     auto fitted = learner.Fit(batch, y.data(), w.has_value() ? w->data() : nullptr, seed);
-    return nb::make_tuple(NodesBytes(*fitted->tree()), ValuesBytes(*fitted->tree()));
+    std::vector<double> pred(static_cast<size_t>(n));
+    fitted->PredictBatch(batch, pred.data());
+    return nb::make_tuple(NodesBytes(*fitted->tree()), ValuesBytes(*fitted->tree()), CategoriesObject(*fitted->tree()),
+                          CopyToNumpy<double>(pred.data(), {pred.size()}));
   }, nb::arg("X"), nb::arg("y"), nb::arg("w").none(), nb::arg("spec"), nb::arg("seed"));
 
   m.def(

@@ -121,8 +121,53 @@ std::unique_ptr<FittedLearner> ExactTreeLearner::Fit(const FitBatch& batch, cons
     g_params.max_leaf_nodes = spec_.max_leaf_nodes;
     g_params.ccp_alpha = spec_.ccp_alpha;
     g_params.monotonic = spec_.monotonic.empty() ? nullptr : spec_.monotonic.data();
-    return std::make_unique<FittedTree>(BuildGeneralTree(batch.cols, batch.sparse, batch.rows.n, batch.n_cols, g, w,
-                                                         batch.missing_mask, g_params, rand_r_state));
+    if (!spec_.has_categorical())
+      return std::make_unique<FittedTree>(BuildGeneralTree(batch.cols, batch.sparse, batch.rows.n, batch.n_cols, g, w,
+                                                           batch.missing_mask, g_params, rand_r_state));
+    // Categorical features: what scikit-learn's OrdinalEncoder does with the rows
+    // of this batch. The categories of a feature are its distinct values in
+    // ascending order, a value's code is its place among them.
+    if (batch.sparse != nullptr) throw std::invalid_argument("Categorical features not supported with sparse inputs");
+    const intp n = batch.rows.n;
+    const size_t p = static_cast<size_t>(batch.n_cols);
+    std::vector<std::vector<float>> categories(p), codes(p);
+    std::vector<std::uint8_t> has_nan(p, 0);
+    std::vector<const float*> cols(batch.cols, batch.cols + p);
+    std::vector<intp> n_categories(p, -1);
+    const intp limit = spec_.random_splitter ? (intp{1} << 24) : kMaxCategories;
+    for (size_t j = 0; j < p; j++) {
+      const size_t column = static_cast<size_t>(batch.col_idx == nullptr ? static_cast<intp>(j) : batch.col_idx[j]);
+      if (column >= spec_.categorical.size() || !spec_.categorical[column]) continue;
+      if (!spec_.monotonic.empty() && spec_.monotonic[j] != 0)
+        throw std::invalid_argument("Categorical features cannot have monotonic constraints.");
+      std::vector<float>& values = categories[j];
+      values.assign(batch.cols[j], batch.cols[j] + n);
+      const auto finite_end = std::partition(values.begin(), values.end(), [](float v) { return v == v; });
+      has_nan[j] = finite_end != values.end();
+      values.erase(finite_end, values.end());
+      std::sort(values.begin(), values.end());
+      values.erase(std::unique(values.begin(), values.end()), values.end());
+      n_categories[j] = static_cast<intp>(values.size());
+    }
+    for (size_t j = 0; j < p; j++)
+      if (n_categories[j] > limit)
+        throw std::invalid_argument("Values for categorical features should be integers in [0, " +
+                                    std::to_string(limit - 1) + "]. Found " + std::to_string(n_categories[j] - 1) + ".");
+    if (spec_.criterion == TreeCriterion::kAbsoluteError)
+      throw std::invalid_argument("Categorical features are not supported with criterion='absolute_error'.");
+    Tree lookup;  // for CodeOf
+    lookup.categories = categories;
+    for (size_t j = 0; j < p; j++) {
+      if (n_categories[j] < 0) continue;
+      codes[j].resize(static_cast<size_t>(n));
+      for (intp i = 0; i < n; i++) codes[j][static_cast<size_t>(i)] = lookup.CodeOf(static_cast<intp>(j), batch.cols[j][i]);
+      cols[j] = codes[j].data();
+    }
+    g_params.n_categories = n_categories.data();
+    Tree tree = BuildGeneralTree(cols.data(), nullptr, n, batch.n_cols, g, w, batch.missing_mask, g_params, rand_r_state);
+    tree.categories = std::move(categories);
+    tree.category_has_nan = std::move(has_nan);
+    return std::make_unique<FittedTree>(std::move(tree));
   }
   Tree tree = BuildExactTree(batch.cols, batch.rows.n, batch.n_cols, g, w, batch.missing_mask,
                              batch.sorted, params, rand_r_state, batch.n_threads);

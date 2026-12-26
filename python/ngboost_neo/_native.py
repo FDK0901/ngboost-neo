@@ -18,6 +18,7 @@ from scipy.sparse import issparse
 import sklearn
 from sklearn.base import clone
 from sklearn.tree import DecisionTreeRegressor
+from sklearn.utils.validation import _check_categorical_features
 from sklearn.tree._tree import NODE_DTYPE, Tree  # pylint: disable=no-name-in-module
 
 from ngboost_neo import _core, _registry
@@ -371,9 +372,10 @@ def tree_spec(base, method="exact", max_bin=256):
     params = base.get_params(deep=False)
     if set(params) != set(_TREE_DEFAULTS):
         return None
-    if params["categorical_features"] is not _TREE_DEFAULTS["categorical_features"]:
-        return None
     options = _general_options(params)
+    if params["categorical_features"] is not None and options is not None:
+        # decided against the data, by resolve_categorical()
+        options["categorical_features"] = params["categorical_features"]
     if options is None or (options and method == "hist"):
         return None
 
@@ -432,6 +434,49 @@ def tree_spec(base, method="exact", max_bin=256):
     return spec
 
 
+def _float32_exact(values):
+    """True if every value is a number that float32 holds exactly (NaN allowed)."""
+    values = np.asarray(values)
+    if values.dtype.kind not in "fiub":
+        return False
+    with np.errstate(over="ignore", invalid="ignore"):
+        back = values.astype(np.float32).astype(np.float64)
+    return np.array_equal(back, values.astype(np.float64), equal_nan=True)
+
+
+def resolve_categorical(spec, X, col_sample, others=()):
+    """Settle the categorical features of a tree spec against the data.
+
+    Returns the spec for the core (with "categorical": one flag per feature), or
+    None when scikit-learn has to fit the trees: the cases it refuses, so that it
+    raises its own errors, and the ones where the columns of a batch are not the
+    columns of X or a category is not a float32 number.
+    """
+    if spec is None or "categorical_features" not in spec:
+        return spec
+    spec = dict(spec)
+    wanted = spec.pop("categorical_features")
+    if col_sample != 1.0 or issparse(X) or spec.get("criterion") == _CRITERIA["absolute_error"]:
+        return None
+    try:
+        mask = _check_categorical_features(X, wanted)
+    except Exception:  # pylint: disable=broad-exception-caught
+        return None
+    if mask is None:
+        return spec or None
+    mask = np.asarray(mask, dtype=bool)
+    if "monotonic_cst" in spec and len(spec["monotonic_cst"]) == mask.size:
+        if np.any(mask & (np.asarray(spec["monotonic_cst"]) != 0)):
+            return None
+    for data in (X, *others):
+        if data is None:
+            continue
+        if issparse(data) or not _float32_exact(np.asarray(data)[:, mask]):
+            return None
+    spec["categorical"] = [bool(m) for m in mask]
+    return spec
+
+
 def python_learner_spec(base):
     return {
         "kind": "python",
@@ -478,17 +523,25 @@ def make_dataset(token, X, want_features, threads):
 
 def sklearn_tree_from_native(base, seed, tree_tuple):
     """A fitted DecisionTreeRegressor equal to the one scikit-learn would build."""
-    _, nodes_bytes, values_bytes, max_depth, n_features = tree_tuple
+    _, nodes_bytes, values_bytes, max_depth, n_features = tree_tuple[:5]
+    categories = tree_tuple[5] if len(tree_tuple) > 5 else None
     est = clone(base)
     if seed is not None:
         est.set_params(random_state=seed)
     nodes = np.frombuffer(nodes_bytes, dtype=NODE_DTYPE).copy()
     values = np.frombuffer(values_bytes, dtype=np.float64).reshape(-1, 1, 1).copy()
+    est.is_categorical_ = None
+    est._categorical_encoder = None
+    est._preprocessor = None
+    est._categorical_counts = None
+    if categories is not None:
+        _fit_preprocessor(est, int(n_features), categories)
+    counts = est._categorical_counts
     tree = Tree(
         n_features,
         np.array([1], dtype=np.intp),
         1,
-        np.full(n_features, -1, dtype=np.intp),
+        np.full(n_features, -1, dtype=np.intp) if counts is None else np.asarray(counts, dtype=np.intp),
     )
     tree.__setstate__(
         {
@@ -498,15 +551,60 @@ def sklearn_tree_from_native(base, seed, tree_tuple):
             "values": values,
         }
     )
-    est.is_categorical_ = None
-    est._categorical_encoder = None
-    est._preprocessor = None
-    est._categorical_counts = None
     est.n_features_in_ = int(n_features)
     est.n_outputs_ = 1
     est.max_features_ = _max_features(base.max_features, int(n_features))
     est.tree_ = tree
     return est
+
+
+def _fit_preprocessor(est, n_features, categories):
+    """Give `est` the encoder scikit-learn fitted on the rows of the tree's batch.
+
+    The encoder is a real one, fitted by scikit-learn's own code on a few rows that
+    hold every category once (and a missing value, if the batch had one): it then
+    has the categories, and so the behaviour, of the one the reference fitted.
+    """
+    mask = _check_categorical_features(np.empty((0, n_features)), est.categorical_features)
+    if mask is None:
+        return
+    lists = []
+    for j in np.flatnonzero(mask):
+        raw, has_nan = categories[j]
+        values = np.frombuffer(raw, dtype=np.float32).astype(np.float64)
+        lists.append(np.append(values, np.nan) if has_nan else values)
+    rows = max(1, max(len(v) for v in lists))
+    X = np.zeros((rows, n_features))
+    for j, values in zip(np.flatnonzero(mask), lists):
+        # the first value fills the rows this feature has no category for
+        X[:, j] = np.resize(values, rows) if len(values) else np.nan
+        if len(values):
+            X[len(values):, j] = values[0]
+    est.is_categorical_ = np.asarray(mask, dtype=bool)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        est._preprocess_X(X, reset=True)
+
+
+def _categories_of(model, n_features):
+    """The categories of a fitted tree's encoder as the core takes them, or None."""
+    encoder = getattr(model, "_categorical_encoder", None)
+    mask = model.is_categorical_
+    if encoder is None or getattr(model, "_preprocessor", None) is None or len(mask) != n_features:
+        return None
+    out = [(b"", False)] * n_features
+    for j, values in zip(np.flatnonzero(mask), encoder.categories_):
+        values = np.asarray(values)
+        if values.dtype.kind not in "fiub":
+            return None
+        values = values.astype(np.float64)
+        has_nan = bool(len(values)) and bool(np.isnan(values[-1]))
+        if has_nan:
+            values = values[:-1]
+        if not _float32_exact(values) or np.any(np.isnan(values)):
+            return None
+        out[j] = (values.astype(np.float32).tobytes(), has_nan)
+    return out
 
 
 def native_tree_from_sklearn(model):
@@ -516,16 +614,19 @@ def native_tree_from_sklearn(model):
     tree = getattr(model, "tree_", None)
     if tree is None or getattr(model, "n_outputs_", None) != 1:
         return None
-    if getattr(model, "is_categorical_", None) is not None:
-        return None
     state = tree.__getstate__()
+    categories = None
+    if getattr(model, "is_categorical_", None) is not None:
+        categories = _categories_of(model, int(tree.n_features))
+        if categories is None:
+            return None
     nodes = state["nodes"]
     if nodes.dtype != NODE_DTYPE:
         return None
     values = state["values"]
     if values.shape != (nodes.shape[0], 1, 1):
         return None
-    if nodes.shape[0] and np.any(nodes["split_kind"] > 0):
+    if categories is None and nodes.shape[0] and np.any(nodes["split_kind"] > 0):
         return None
     return (
         "tree",
@@ -533,6 +634,7 @@ def native_tree_from_sklearn(model):
         np.ascontiguousarray(values, dtype=np.float64).tobytes(),
         int(state["max_depth"]),
         int(tree.n_features),
+        categories,
     )
 
 

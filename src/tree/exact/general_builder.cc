@@ -119,7 +119,20 @@ struct SplitRecord {
   double improvement = -kInf;
   double impurity_left = kInf, impurity_right = kInf;
   bool missing_go_to_left = false;
+  std::uint32_t left_cat_bitset[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  std::int8_t split_kind = kSplitNumeric;
 };
+
+// _utils.pxd: goes_left, for the value the splitter sees (a number or a code)
+bool GoesLeft(const SplitRecord& s, float v) {
+  if (std::isnan(v)) return s.missing_go_to_left;
+  if (s.split_kind == kSplitNumeric) return static_cast<double>(v) <= s.threshold;
+  if (s.split_kind == kSplitCategoricalBitset) {
+    const std::uint8_t c = static_cast<std::uint8_t>(v);
+    return ((s.left_cat_bitset[c / 32] >> (c % 32)) & 1U) != 0;
+  }
+  return (MixU32(s.left_cat_bitset[0] ^ static_cast<std::uint32_t>(v)) & 1U) != 0;
+}
 
 struct ParentInfo {
   double lower_bound = -kInf, upper_bound = kInf;
@@ -459,8 +472,9 @@ class Mae final : public Criterion {
 class DensePartitioner {
  public:
   DensePartitioner(const float* const* cols, const std::uint8_t* missing, std::vector<intp>* samples,
-                   std::vector<float>* values)
-      : cols_(cols), missing_(missing), samples_(samples->data()), values_(values->data()) {}
+                   std::vector<float>* values, const double* y, const double* w, const intp* n_categories)
+      : cols_(cols), missing_(missing), samples_(samples->data()), values_(values->data()), y_(y), w_(w),
+        n_categories_(n_categories) {}
   void InitNodeSplit(intp start, intp end) {
     start_ = start;
     end_ = end;
@@ -489,8 +503,14 @@ class DensePartitioner {
       for (intp i = start_; i < end_; i++) values_[i] = x[samples_[i]];
     }
     n_missing = miss;
+    n_categories_current = n_categories_ == nullptr ? 0 : n_categories_[feature];
     const intp end_non_missing = end_ - miss;
     if (miss == end_ - start_) return true;
+    if (n_categories_current > 0) {
+      SortCategories(n_categories_current);
+      if (miss > 0) return false;
+      return values_[start_] == values_[end_non_missing - 1];
+    }
     SimultaneousSort(values_ + start_, samples_ + start_, end_non_missing - start_);
     if (miss > 0) return false;
     return values_[end_non_missing - 1] <= values_[start_] + kFeatureThreshold;
@@ -532,8 +552,27 @@ class DensePartitioner {
     }
     if (missing_left && *p == start_) *p = start_ + n_missing;
     *p += 1;
-    while (*p < end_non_missing && values_[*p] <= values_[*p - 1] + kFeatureThreshold) *p += 1;
+    if (n_categories_current > 0) {
+      while (*p < end_non_missing && values_[*p] == values_[*p - 1]) *p += 1;
+    } else {
+      while (*p < end_non_missing && values_[*p] <= values_[*p - 1] + kFeatureThreshold) *p += 1;
+    }
     *p_prev = *p - 1;
+  }
+  // The categories on the left of position p, as a bitset.
+  void CatPositionToBitset(intp position, bool missing_left, std::uint32_t* bitset) const {
+    intp n_left_non_missing = position - start_;
+    if (missing_left) n_left_non_missing -= n_missing;
+    std::fill(bitset, bitset + 8, 0U);
+    if (n_left_non_missing <= 0) return;
+    intp offset = 0;
+    for (intp r = 0; r < n_categories_current; r++) {
+      const intp c = sorted_cat_[r];
+      const std::uint8_t bit = static_cast<std::uint8_t>(c);
+      bitset[bit / 32] |= (1U << (bit % 32));
+      offset += counts_[c];
+      if (offset >= n_left_non_missing) break;
+    }
   }
   intp PartitionSamples(const SplitRecord& s) {
     intp b = start_, e = end_;
@@ -561,16 +600,57 @@ class DensePartitioner {
     }
   }
   intp n_missing = 0;
+  intp n_categories_current = 0;
 
  private:
-  static bool GoesLeft(const SplitRecord& s, float v) {
-    return std::isnan(v) ? s.missing_go_to_left : static_cast<double>(v) <= s.threshold;
+  // sort_categories: orders the samples by the mean target of their category
+  // (Breiman's shortcut), keeping the samples of one category together.
+  void SortCategories(intp nc) {
+    const intp end_non_missing = end_ - n_missing;
+    std::fill(means_, means_ + nc, 0.0);
+    std::fill(counts_, counts_ + nc, intp{0});
+    std::fill(weighted_, weighted_ + nc, 0.0);
+    for (intp p = start_; p < end_non_missing; p++) {
+      const int c = static_cast<int>(values_[p]);
+      counts_[c] += 1;
+      const double w = w_ == nullptr ? 1.0 : w_[samples_[p]];
+      means_[c] = madd(w, y_[samples_[p]], means_[c]);
+      weighted_[c] += w;
+    }
+    for (intp c = 0; c < nc; c++) {
+      if (weighted_[c] > 0) means_[c] /= weighted_[c];
+      sorted_cat_[c] = c;
+    }
+    SimultaneousSort(means_, sorted_cat_, nc);
+    intp offset = 0;
+    for (intp r = 0; r < nc; r++) {
+      const intp c = sorted_cat_[r];
+      offset += counts_[c];
+      offsets_[c] = start_ + offset - 1;
+    }
+    intp p = start_;
+    while (p < end_non_missing) {
+      const int c = static_cast<int>(values_[p]);
+      const intp new_p = offsets_[c];
+      if (new_p > p) {
+        std::swap(values_[p], values_[new_p]);
+        std::swap(samples_[p], samples_[new_p]);
+        offsets_[c] -= 1;
+      } else {
+        p += 1;
+      }
+    }
   }
   const float* const* cols_;
   const std::uint8_t* missing_;
   intp* samples_;
   float* values_;
+  const double* y_;
+  const double* w_;
+  const intp* n_categories_;
   intp start_ = 0, end_ = 0;
+  intp counts_[kMaxCategories], sorted_cat_[kMaxCategories], offsets_[kMaxCategories];
+  double weighted_[kMaxCategories], means_[kMaxCategories];
 };
 
 class SparsePartitioner {
@@ -636,7 +716,9 @@ class SparsePartitioner {
     ExtractNnz(s.feature);
     Partition(s.threshold);
   }
+  void CatPositionToBitset(intp, bool, std::uint32_t*) const {}  // sparse features are never categorical
   intp n_missing = 0;
+  intp n_categories_current = 0;
 
  private:
   void SparseSwap(intp a, intp b) {
@@ -756,6 +838,7 @@ class Grower {
 
  private:
   int Cst(intp feature) const { return params_.monotonic == nullptr ? 0 : params_.monotonic[feature]; }
+  intp Categories(intp feature) const { return params_.n_categories == nullptr ? 0 : params_.n_categories[feature]; }
 
   // Draws the next feature as both splitters do. False: a known constant one.
   struct Draw {
@@ -824,9 +907,15 @@ class Grower {
           const double proxy = c_.ProxyImprovement();
           if (proxy > best_proxy) {
             best_proxy = proxy;
-            cur.threshold = (p == end - n_missing && !missing_left)
-                                ? kInf
-                                : static_cast<double>(values_[p_prev]) / 2.0 + static_cast<double>(values_[p]) / 2.0;
+            if (part_.n_categories_current > 0) {
+              cur.split_kind = kSplitCategoricalBitset;
+              part_.CatPositionToBitset(p, missing_left, cur.left_cat_bitset);
+            } else {
+              cur.split_kind = kSplitNumeric;
+              cur.threshold = (p == end - n_missing && !missing_left)
+                                  ? kInf
+                                  : static_cast<double>(values_[p_prev]) / 2.0 + static_cast<double>(values_[p]) / 2.0;
+            }
             cur.missing_go_to_left = n_missing == 0 ? n_left > n_right : missing_left;
             best = cur;
           }
@@ -865,11 +954,29 @@ class Grower {
       Take(&d, f_j);
       const bool missing_left = n_missing != 0 ? SkRandInt(0, 2, &rand_) != 0 : false;
       cur.missing_go_to_left = missing_left;
-      const double low = lo, high = hi;
-      cur.threshold = ((high - low) * static_cast<double>(SkRandR(&rand_)) / static_cast<double>(kSkRandRMax)) + low;
-      if (cur.threshold == high) cur.threshold = low;
-      cur.pos = part_.PartitionSamples(cur);
-      const intp n_left = cur.pos - start, n_right = end - cur.pos;
+      intp n_left = 0, n_right = 0;
+      if (Categories(cur.feature) > 0) {
+        // seeds are drawn until neither side is empty
+        cur.split_kind = kSplitCategoricalHash;
+        std::fill(cur.left_cat_bitset, cur.left_cat_bitset + 8, 0U);
+        bool found = false;
+        for (int attempt = 0; attempt < 100 && !found; attempt++) {
+          cur.left_cat_bitset[0] = static_cast<std::uint32_t>(SkRandInt(1, kSkRandRMax, &rand_));
+          cur.pos = part_.PartitionSamples(cur);
+          n_left = cur.pos - start;
+          n_right = end - cur.pos;
+          found = n_left != 0 && n_right != 0;
+        }
+        if (!found) continue;
+      } else {
+        cur.split_kind = kSplitNumeric;
+        const double low = lo, high = hi;
+        cur.threshold = ((high - low) * static_cast<double>(SkRandR(&rand_)) / static_cast<double>(kSkRandRMax)) + low;
+        if (cur.threshold == high) cur.threshold = low;
+        cur.pos = part_.PartitionSamples(cur);
+        n_left = cur.pos - start;
+        n_right = end - cur.pos;
+      }
       if (n_left < b.min_samples_leaf || n_right < b.min_samples_leaf) continue;
       c_.Reset();
       c_.Update(cur.pos);
@@ -940,9 +1047,14 @@ class Grower {
       node.split_kind = kSplitLeaf;
     } else {
       node.feature = split.feature;
-      node.threshold = split.threshold;
+      if (Categories(split.feature) > 0) {
+        node.threshold = -kInf;
+        std::memcpy(node.left_cat_bitset, split.left_cat_bitset, sizeof(node.left_cat_bitset));
+      } else {
+        node.threshold = split.threshold;
+      }
       node.missing_go_to_left = split.missing_go_to_left ? 1 : 0;
-      node.split_kind = kSplitNumeric;
+      node.split_kind = split.split_kind;
     }
     tree_.nodes.push_back(node);
     if (parent != kTreeUndefined) {
@@ -1178,6 +1290,7 @@ Tree Prune(const Tree& t, double ccp_alpha) {
       node.threshold = static_cast<double>(kTreeUndefined);
       node.missing_go_to_left = 0;
       node.split_kind = kSplitLeaf;
+      std::memset(node.left_cat_bitset, 0, sizeof(node.left_cat_bitset));
     }
     const intp id = out.node_count();
     out.nodes.push_back(node);
@@ -1233,7 +1346,7 @@ Tree BuildGeneralTree(const float* const* cols, const SparseMatrix* sparse, intp
                                      sample_weight, params, rand_r_state)
                .Build();
   } else {
-    DensePartitioner part(cols, missing_mask, &samples, &values);
+    DensePartitioner part(cols, missing_mask, &samples, &values, y, sample_weight, params.n_categories);
     tree = Grower<DensePartitioner>(criterion.get(), &part, &samples, &values, n_samples, weighted, n_features, y,
                                     sample_weight, params, rand_r_state)
                .Build();

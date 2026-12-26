@@ -480,6 +480,13 @@ class NGBoost:
         ds = _native.make_dataset(_native.PREDICT, X, True, threads)
         if ds.has_features and not ds.exact_safe:
             return None
+        categorical = model.categorical_columns()
+        if categorical:
+            # categories are looked up as float32 numbers
+            if issparse(X) or max(categorical) >= X.shape[1]:
+                return None
+            if not _native._float32_exact(np.asarray(X)[:, categorical]):
+                return None
         return ds
 
     def _pred_param_array(self, X, max_iter=None, staged=False):
@@ -1004,6 +1011,9 @@ class NGBoost:
         tree_specs = [
             _native.tree_spec(base, method, self.max_bin) if not degenerate else None
             for base in base_learners
+        ]
+        tree_specs = [
+            _native.resolve_categorical(s, X, self.col_sample, (X_val,)) for s in tree_specs
         ]
         want_features = any(s is not None for s in tree_specs)
 

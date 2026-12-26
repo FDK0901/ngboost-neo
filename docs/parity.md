@@ -40,8 +40,13 @@ presorted orders, 1 and 8 threads) against scikit-learn.
 
 - The same versions of NumPy, SciPy and scikit-learn in both runs, and the same
   machine: the reference itself is not reproducible across CPU architectures.
-- A base learner the native tree covers: `DecisionTreeRegressor` with any options but
-  `categorical_features`, on dense or sparse features. Anything else is fitted
+- A base learner the native tree covers: `DecisionTreeRegressor` with any options, on
+  dense or sparse features. With `categorical_features` the core does what
+  scikit-learn's `OrdinalEncoder` does on the rows of each batch, and the trees in
+  `base_models` carry a real, fitted encoder with the same categories; the cases
+  scikit-learn refuses (column subsampling, more than 256 categories for the best
+  splitter, sparse features) and categories that are not float32 numbers go to
+  scikit-learn. Anything else is fitted
   by scikit-learn itself through the callback path, which is exact by
   construction. (The options beyond depth, leaf sizes and minimum decrease, and sparse
   features, go through `src/tree/exact/general_builder.cc`, a step-by-step port
@@ -88,13 +93,17 @@ float32. So the exact mode and the GPU cannot drift apart in their formulas;
   scikit-learn wrapper does): the reference then scales its predictions in
   single precision, while the callback path here converts them to float64
   first. Such fits agree to float32 rounding, not bit for bit.
-- AVX-512 was verified under Intel's Software Development Emulator
-  (`sde64 -skx`, Skylake-X) on an AVX2 machine, where the whole of
-  `tests/parity` passes with NumPy's loops bound. It has not been run on
-  AVX-512 hardware; the emulator executes the same instructions, so a
-  difference there would be a surprise, but it is not a measurement.
 - Windows: not built or tested.
 
-Verified platforms: macOS arm64 (Apple M5), Linux x86-64 (two machines, AVX2;
-and AVX-512 under the emulator) and Linux aarch64 (glibc, in a container on the
-Apple machine). On each the whole of `tests/parity` passes.
+Verified platforms: macOS arm64 (Apple M5); Linux x86-64 with AVX2 (two machines)
+and with AVX-512 (a Sapphire Rapids cloud machine, and Skylake-X under the
+emulator); Linux aarch64 (a Neoverse N1 cloud machine, and a container on the
+Apple machine). On each the whole of `tests/parity` passes. `tools/cloud_vm.sh`
+and `tools/linux_selftest.sh` rerun it on cloud machines.
+
+On Linux aarch64 the build needs GCC 14 or later, or Clang. Older GCC reads
+`-ffp-contract=on` as `off` and cannot compile SciPy's special functions the way
+SciPy's wheels are compiled. The build then says so, and the package checks at
+first use whether the functions its distributions call still return SciPy's bits
+(with GCC 13.3 they do; only `log_ndtr`, which nothing uses, differs); if not,
+the exact mode leaves the affected distributions to their Python classes.

@@ -31,8 +31,8 @@ machine does not have falls back to the CPU with a warning.
 
 Verified by `tests/parity` (over 1000 tests) against the reference at commit `bfd2e22`
 with NumPy 2.5.5, SciPy 1.18.1 and scikit-learn 1.10.0, on macOS arm64, on
-Linux x86-64 (two AVX2 machines, and AVX-512 under Intel's SDE emulator) and
-on Linux aarch64 (in a container):
+Linux x86-64 (two AVX2 machines, and AVX-512 on a Sapphire Rapids cloud machine)
+and on Linux aarch64 (a Neoverse N1 cloud machine):
 
 - every built-in distribution, for `LogScore` and,
   where the reference has it, `CRPScore`: Normal, NormalFixedVar,
@@ -43,8 +43,7 @@ on Linux aarch64 (in a container):
 - regression, classification and survival; `minibatch_frac`, `col_sample`,
   sample weights, validation sets, early stopping, the automatic validation
   split, `partial_fit`, missing values, sparse features, float32 targets, every option of
-  `DecisionTreeRegressor` (categorical features through scikit-learn itself), any
-  `n_jobs`.
+  `DecisionTreeRegressor` including categorical features, any `n_jobs`.
 
 BetaBinomial, BetaBinomialEstN, LogitNormal and NegativeBinomial estimate their
 metric by Monte Carlo from NumPy's *global* random state. The port makes the
@@ -156,8 +155,7 @@ scikit-learn < 1.3) fail in the reference itself and fail here in the same way.
 - `tree_method="exact"` exists on the CPU only, and its bit-for-bit promise is
   tied to the NumPy / SciPy / scikit-learn versions above; other NumPy and
   SciPy versions are expected to work but are not verified. scikit-learn has to
-  be 1.10: trees are exchanged in its private memory layout. AVX-512 was verified under an emulator
-  (Skylake-X), not on hardware. Windows has not been built or tested (no such
+  be 1.10: trees are exchanged in its private memory layout. Windows has not been built or tested (no such
   machine was available).
 - `tree_method="hist"` needs `max_depth` between 1 and 12 and uses at most 255
   bins per feature. Sparse features are made dense for it. The tree options

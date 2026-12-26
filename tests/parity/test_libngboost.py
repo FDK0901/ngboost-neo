@@ -27,6 +27,14 @@ L.ngb_last_error.restype = L.ngb_version.restype = L.ngb_distribution_names.rest
 for _f in ("n_params", "n_iterations", "best_iteration", "train_loss", "val_loss", "target_dim"):
     getattr(L, "ngb_model_" + _f).restype = I64
 L.ngb_dist_n_params.restype = I64
+# The comparisons with the Python reference are bit for bit where NumPy computes
+# exp and log with the C library, as this library does. On x86-64 with AVX-512
+# NumPy has its own, whose last bits differ now and then; that can change which
+# of two equally good splits is taken, so there the models are not comparable.
+from ngboost_neo import _native  # noqa: E402
+
+SAME_MATH = all(v == "libm" for v in _native.ensure_numpy_backends()["math"].values())
+same_math = pytest.mark.skipif(not SAME_MATH, reason="NumPy uses its own AVX-512 exp and log here; the library uses the C library's")
 LINUX_BLAS = os.name == "posix" and os.uname().sysname == "Linux"
 if LINUX_BLAS:
     _libs = glob.glob(os.path.join(os.path.dirname(np.__file__), "..", "numpy.libs", "*openblas*"))
@@ -157,6 +165,7 @@ def fit_both(name, score="LogScore", base=None, lib_options=None, X=None, y=None
     return ref, m, X, y
 
 
+@same_math
 @pytest.mark.parametrize("name", NAMES)
 def test_same_model(name):
     """Every distribution: parameters, losses and predictions of the reference."""
@@ -178,6 +187,7 @@ def test_same_model(name):
     L.ngb_model_free(m)
 
 
+@same_math
 @pytest.mark.parametrize("name", ["Normal", "LogNormal", "Exponential", "Laplace", "NormalFixedVar", "NormalFixedMean"])
 def test_crps(name):
     ref, m, X, _ = fit_both(name, "CRPScore")
@@ -191,12 +201,14 @@ def test_crps(name):
     (dict(max_features=0.5, min_weight_fraction_leaf=0.1, min_impurity_decrease=1e-3), {}),
     (dict(monotonic_cst=[1, 0, -1, 0, 0]), {}),
 ])
+@same_math
 def test_options(base, kw):
     text = {"monotonic_cst": "1,0,-1,0,0"} if "monotonic_cst" in base else {}
     ref, m, X, _ = fit_both("Normal", base=base, lib_options=text, **kw)
     assert predict(m, X).tobytes() == np.ascontiguousarray(ref.pred_param(X)).tobytes()
 
 
+@same_math
 def test_sparse_input():
     X, y = problem("Normal")
     X = sparse.csr_matrix(X * (np.random.RandomState(1).rand(*X.shape) < 0.4))
@@ -207,6 +219,7 @@ def test_sparse_input():
     assert predict(a, X).tobytes() == predict(b, X).tobytes()
 
 
+@same_math
 def test_missing_weights_survival_and_early_stopping():
     X, y = problem("LogNormal", 400)
     w, event = np.random.RandomState(1).rand(400), np.random.RandomState(2).randint(0, 2, 400)
@@ -376,6 +389,7 @@ def train_together(shards, **kw):
     return models
 
 
+@same_math
 @pytest.mark.parametrize("name", ["Normal", "T", "Gamma", "Weibull", "LogNormal", "Categorical", "Laplace"])
 def test_distributed_equals_the_python_model(name):
     """Library workers build the model that the Python package builds in one
@@ -400,6 +414,56 @@ def test_distributed_equals_the_python_model(name):
     assert init.tobytes() == np.asarray(ref.init_params, dtype=float).ravel().tobytes()
 
 
+def test_distributed_equals_one_process():
+    """Without Python in the comparison: workers against one process of the library."""
+    X, y = problem("Gamma", 900)
+    kw = dict(distribution="Gamma", n_estimators=10, learning_rate=0.1, col_sample=0.6, tree_method="hist")
+    models = train_together([(X[:400], y[:400]), (X[400:], y[400:])], **kw)
+    single = predict(train(options(**kw), dataset(X, y)), X)
+    assert all(predict(m, X).tobytes() == single.tobytes() for m in models)
+
+
+@same_math
+def test_categorical_features(tmp_path):
+    """Trees that split on sets of categories: the reference's model, and files that carry it."""
+    import ngboost_neo
+    from ngboost_neo.export import export_model
+
+    rng = np.random.RandomState(0)
+    X = rng.randn(400, 5)
+    X[:, 1] = rng.randint(0, 7, 400)
+    X[:, 3] = rng.choice([10.0, 20.5, -3.0, 7.0], 400)
+    y = X[:, 0] + np.where(np.isin(X[:, 1], [1, 4]), 2.0, -1.0) + (X[:, 3] == 20.5) + rng.randn(400) * 0.3
+    X[rng.rand(400) < 0.1, 1] = np.nan
+    X_new = X.copy()
+    X_new[:30, 1], X_new[30:60, 3] = 99, 0.25
+    for splitter in ("best", "random"):
+        base = DecisionTreeRegressor(max_depth=4, categorical_features=[1, 3], splitter=splitter)
+        kw = dict(n_estimators=6, learning_rate=0.2, minibatch_frac=0.7, random_state=3)
+        ref = ngboost.NGBRegressor(Base=base, verbose=False, **kw).fit(X, y)
+        m = train(options(categorical_features="1,3", max_depth=4, splitter=splitter, **kw), dataset(X, y))
+        want = np.ascontiguousarray(ref.pred_param(X_new)).tobytes()
+        assert predict(m, X_new).tobytes() == want
+        path = str(tmp_path / "m.ngb").encode()
+        ok(L.ngb_model_save(m, path))
+        assert open(path, "rb").read(8) == b"NGBOOST2"
+        back = P()
+        ok(L.ngb_model_load(path, None, None, C.byref(back)))
+        assert predict(back, X_new).tobytes() == want
+        neo = ngboost_neo.NGBRegressor(Base=base, verbose=False, **kw).fit(X, y)
+        export_model(neo, tmp_path / "e.ngb")
+        ok(L.ngb_model_load(str(tmp_path / "e.ngb").encode(), None, None, C.byref(back)))
+        assert predict(back, X_new).tobytes() == want
+        ok(L.ngb_model_continue(back, I64(2), dataset(X, y), None, None))
+    plain = train(options(n_estimators=2), dataset(X[:, [0, 2, 4]], y))
+    ok(L.ngb_model_save(plain, path))
+    assert open(path, "rb").read(8) == b"NGBOOST1"
+    for kw, text in ((dict(tree_method="hist"), "exact"), (dict(categorical_features="7"), "does not have"),
+                     (dict(categorical_features="1", criterion="absolute_error"), "absolute_error")):
+        with pytest.raises(NgbError, match=text):
+            train(options(**dict(dict(categorical_features="1,3", n_estimators=2), **kw)), dataset(X, y))
+
+
 def test_distributed_survival_and_failures():
     import ngboost_neo
     import ngboost_neo.distns as ND
@@ -412,7 +476,8 @@ def test_distributed_survival_and_failures():
     all_events = np.r_[event[:300], np.ones(300, dtype=int)]
     ref = ngboost_neo.NGBSurvival(Dist=ND.LogNormal, tree_method="hist", n_estimators=8, verbose=False, random_state=0)
     ref.fit(X, y, all_events)
-    assert predict(models[1], X).tobytes() == np.ascontiguousarray(ref.pred_param(X)).tobytes()
+    if SAME_MATH:
+        assert predict(models[1], X).tobytes() == np.ascontiguousarray(ref.pred_param(X)).tobytes()
     with pytest.raises(NgbError, match="targets > 0|lost the connection|starting fit"):
         train_together([(X[:300], y[:300]), (X[300:], -y[300:])], distribution="Gamma", n_estimators=3)
     with pytest.raises(NgbError, match="exact"):

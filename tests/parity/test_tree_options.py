@@ -102,7 +102,7 @@ def test_poisson_trees(name, kind):
     y = rng.poisson(np.exp(np.nan_to_num(X[:, 0]) * 0.5)).astype(float)
     for w in (None, rng.rand(500)):
         t = DecisionTreeRegressor(**dict(dict(max_depth=5, random_state=4), **OPTIONS.get(name, {}), criterion="poisson"))
-        nodes, values = _core.fit_tree(X.astype(np.float32), y, w, _native.tree_spec(t), 0)
+        nodes, values = _core.fit_tree(X.astype(np.float32), y, w, _native.tree_spec(t), 0)[:2]
         t.fit(X, y, sample_weight=w)
         state = t.tree_.__getstate__()
         assert state["nodes"].tobytes() == nodes and state["values"].tobytes() == values

@@ -38,9 +38,16 @@ struct ExactTreeSpec {
   intp max_leaf_nodes = -1;
   double ccp_alpha = 0.0;
   std::vector<std::int8_t> monotonic;  // empty: no constraints
+  // Per feature of the data: 1 for a categorical one. Empty: none.
+  std::vector<std::uint8_t> categorical;
+  bool has_categorical() const {
+    for (std::uint8_t c : categorical)
+      if (c) return true;
+    return false;
+  }
   bool general() const {
     return criterion != TreeCriterion::kSquaredError || random_splitter || max_features != kAll ||
-           max_leaf_nodes >= 0 || ccp_alpha != 0.0 || !monotonic.empty();
+           max_leaf_nodes >= 0 || ccp_alpha != 0.0 || !monotonic.empty() || has_categorical();
   }
 };
 

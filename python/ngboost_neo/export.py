@@ -1,6 +1,7 @@
 """Models for libngboost, the library for C, C++ and Rust (include/ngboost.h)."""
 
 import numpy as np
+from sklearn.utils.validation import _check_categorical_features
 
 from ngboost_neo import _core, _native, _registry
 from ngboost_neo.scores import CRPScore, LogScore
@@ -9,11 +10,14 @@ from ngboost_neo.scores import CRPScore, LogScore
 _NAMES = {"MVN": "MultivariateNormal"}
 
 
-def _tree_options(base):
+def _tree_options(base, n_features):
     """The options of a DecisionTreeRegressor as the library reads them."""
     out = {}
     for key, value in base.get_params(deep=False).items():
         if key == "categorical_features":
+            mask = None if value is None else _check_categorical_features(np.empty((0, n_features)), value)
+            if mask is not None:
+                out[key] = ",".join(str(int(j)) for j in np.flatnonzero(mask))
             continue
         if key == "monotonic_cst" and value is not None:
             value = ",".join(str(int(v)) for v in value)
@@ -54,8 +58,8 @@ def library_bytes(model):
         "natural_gradient": "true" if model.natural_gradient else "false",
         "tree_method": str(model.tree_method).lower(),
     }
-    if hasattr(base, "get_params") and _native.tree_spec(base) is not None:
-        options.update(_tree_options(base))
+    if hasattr(base, "get_params") and _native.tree_spec(base, "exact") is not None:
+        options.update(_tree_options(base, int(model.n_features)))
     results = getattr(model, "evals_result", None) or {}
     losses = [
         [float(v) for v in next(iter(results.get(part, {}).values()), []) if np.ndim(v) == 0] for part in ("train", "val")

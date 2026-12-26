@@ -168,6 +168,13 @@ What to know:
   The two agree to rounding.
 - On x86-64 with AVX-512 NumPy has its own `exp`, `log`, `log1p` and `power`; the library
   uses the C library's, which differ in the last bit now and then.
+  Measured on a Sapphire Rapids machine and under an emulator: 15 of the 24
+  distributions ended with parameters that differ from the reference's in the last
+  bits, and three with a visibly different (equally good) model, because a last-bit
+  difference can decide between two equally good splits. The Python package is not
+  affected: it calls NumPy's own loops there.
+- On Linux aarch64 build with GCC 14 or later, or Clang: older GCC cannot compile
+  SciPy's special functions the way SciPy's wheels are compiled.
 - float32 targets are converted to double before anything is computed.
 - The Python package's distributed front end is Dask (docs/distributed.md); both use the same
   workers underneath.

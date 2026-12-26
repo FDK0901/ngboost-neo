@@ -86,6 +86,7 @@ const OptionInfo kOptions[] = {
     {"min_impurity_decrease", Type::kReal, "0", 0, kNoLimit},
     {"ccp_alpha", Type::kReal, "0", 0, kNoLimit},
     {"monotonic_cst", Type::kInts, "none", 0, 0},
+    {"categorical_features", Type::kInts, "none", 0, 0},
     {"tree_random_state", Type::kInt, "none", 0, 4294967295.0},
     {"n_workers", Type::kInt, "0", 0, 1e6},
     {"worker_rank", Type::kInt, "0", 0, 1e6},
@@ -195,6 +196,11 @@ ExactTreeSpec ReadTree(const Options& options) {
   for (double v : ParseList("monotonic_cst", r.Text("monotonic_cst"))) {
     if (v != 0 && v != 1 && v != -1) Invalid("option 'monotonic_cst' takes 1, 0 and -1");
     s.monotonic.push_back(static_cast<std::int8_t>(v));
+  }
+  for (double v : ParseList("categorical_features", r.Text("categorical_features"))) {
+    if (!(v >= 0 && v < 1e9) || v != std::floor(v)) Invalid("option 'categorical_features' takes column numbers from 0");
+    if (s.categorical.size() <= static_cast<size_t>(v)) s.categorical.resize(static_cast<size_t>(v) + 1, 0);
+    s.categorical[static_cast<size_t>(v)] = 1;
   }
   return s;
 }
@@ -782,9 +788,12 @@ void FitWith(Estimator* self, Communicator* comm, const Dataset& train_in, const
   const bool hist = e.learner == nullptr && (distributed || method == "hist" || (method == "auto" && !on_cpu));
   if (e.learner != nullptr && !on_cpu) Invalid("a custom base learner runs on the CPU");
   const ExactTreeSpec tree = ReadTree(options);
+  if (static_cast<intp>(tree.categorical.size()) > train->p)
+    Invalid("categorical_features names a column the data does not have");
   if (hist) {
     if (tree.general()) Invalid("tree_method=hist does not take the options criterion, splitter, max_features, "
-                                "max_leaf_nodes, ccp_alpha and monotonic_cst; tree_method=exact does");
+                                "max_leaf_nodes, ccp_alpha, monotonic_cst and categorical_features; "
+                                "tree_method=exact does");
     if (!tree.has_max_depth || tree.max_depth > 12) Invalid("tree_method=hist needs a max_depth between 1 and 12");
   }
 
@@ -1052,6 +1061,9 @@ bool Estimator::FeatureImportances(double* out) const {
 namespace {
 
 const char kMagic[8] = {'N', 'G', 'B', 'O', 'O', 'S', 'T', '1'};
+// with categorical features: every node also has its kind of split and its set of
+// categories, and every tree the categories of its features
+const char kMagicCategorical[8] = {'N', 'G', 'B', 'O', 'O', 'S', 'T', '2'};
 
 class Writer {
  public:
@@ -1119,7 +1131,7 @@ class Parser {
   size_t at_ = 0;
 };
 
-void WriteTree(Writer* w, const Tree& t) {
+void WriteTree(Writer* w, const Tree& t, bool categorical) {
   w->I(t.max_depth);
   w->I(t.node_count());
   for (size_t i = 0; i < t.nodes.size(); i++) {
@@ -1133,14 +1145,32 @@ void WriteTree(Writer* w, const Tree& t) {
     w->D(n.weighted_n_node_samples);
     w->I(n.missing_go_to_left);
     w->D(t.value[i]);
+    if (categorical) {
+      w->I(n.split_kind);
+      w->Raw(n.left_cat_bitset, sizeof n.left_cat_bitset);
+    }
+  }
+  if (!categorical) return;
+  w->I(static_cast<std::int64_t>(t.categories.size()));
+  for (size_t j = 0; j < t.categories.size(); j++) {
+    w->I(j < t.category_has_nan.size() && t.category_has_nan[j] != 0);
+    w->I(static_cast<std::int64_t>(t.categories[j].size()));
+    w->Raw(t.categories[j].data(), t.categories[j].size() * sizeof(float));
   }
 }
 
-Tree ReadTreeNodes(Parser* p, intp n_cols) {
+bool HasCategoricalTrees(const Model& model) {
+  for (const IterationRecord& it : model.iterations)
+    for (const auto& l : it.learners)
+      if (l->tree() != nullptr && !l->tree()->categories.empty()) return true;
+  return false;
+}
+
+Tree ReadTreeNodes(Parser* p, intp n_cols, bool categorical) {
   Tree t;
   t.n_features = n_cols;
   t.max_depth = p->I();
-  const size_t n = p->Count(72);
+  const size_t n = p->Count(categorical ? 112 : 72);
   if (n == 0) Parser::Bad();
   const intp count = static_cast<intp>(n);
   for (intp i = 0; i < count; i++) {
@@ -1156,14 +1186,36 @@ Tree ReadTreeNodes(Parser* p, intp n_cols) {
     node.missing_go_to_left = p->Flag();
     const bool leaf = node.left_child == kTreeLeaf;
     node.split_kind = leaf ? kSplitLeaf : kSplitNumeric;
+    const double value = p->D();
+    if (categorical) {
+      const std::int64_t kind = p->I();
+      p->Raw(node.left_cat_bitset, sizeof node.left_cat_bitset);
+      if (kind < kSplitLeaf || kind > kSplitCategoricalHash || (!leaf && kind == kSplitLeaf)) Parser::Bad();
+      node.split_kind = static_cast<std::int8_t>(kind);
+    }
     // children come after their parent, so that a walk always ends
     if (leaf ? node.right_child != kTreeLeaf
              : (node.left_child <= i || node.left_child >= count || node.right_child <= i ||
                 node.right_child >= count || node.feature < 0 || node.feature >= n_cols))
       Parser::Bad();
     t.nodes.push_back(node);
-    t.value.push_back(p->D());
+    t.value.push_back(value);
   }
+  if (!categorical) return t;
+  const size_t n_lists = p->Count(16);
+  if (n_lists != 0 && n_lists != static_cast<size_t>(n_cols)) Parser::Bad();
+  t.categories.resize(n_lists);
+  t.category_has_nan.resize(n_lists);
+  for (size_t j = 0; j < n_lists; j++) {
+    t.category_has_nan[j] = p->Flag() ? 1 : 0;
+    t.categories[j].resize(p->Count(sizeof(float)));
+    p->Raw(t.categories[j].data(), t.categories[j].size() * sizeof(float));
+    // in ascending order: they are searched
+    for (size_t q = 0; q < t.categories[j].size(); q++)
+      if (!std::isfinite(t.categories[j][q]) || (q > 0 && !(t.categories[j][q - 1] < t.categories[j][q]))) Parser::Bad();
+  }
+  for (const TreeNode& node : t.nodes)
+    if (node.left_child != kTreeLeaf && node.split_kind > kSplitNumeric && t.categories.empty()) Parser::Bad();
   return t;
 }
 
@@ -1171,7 +1223,8 @@ Tree ReadTreeNodes(Parser* p, intp n_cols) {
 
 std::string Estimator::Save() const {
   Writer w;
-  w.Raw(kMagic, sizeof kMagic);
+  const bool categorical = HasCategoricalTrees(model);
+  w.Raw(categorical ? kMagicCategorical : kMagic, sizeof kMagic);
   w.I(custom_dist);
   w.I(learner != nullptr);
   w.S(dist.name);
@@ -1208,7 +1261,7 @@ std::string Estimator::Save() const {
     for (intp c : it.col_idx) w.I(c);
     for (const auto& l : it.learners) {
       if (l->tree() != nullptr) {
-        WriteTree(&w, *l->tree());
+        WriteTree(&w, *l->tree(), categorical);
         continue;
       }
       const auto* fitted = dynamic_cast<const UserFitted*>(l.get());
@@ -1234,7 +1287,8 @@ std::unique_ptr<Estimator> Estimator::Load(const std::string& bytes, const ngb_d
   Parser p(bytes);
   char magic[sizeof kMagic];
   p.Raw(magic, sizeof magic);
-  if (std::memcmp(magic, kMagic, sizeof kMagic) != 0) Parser::Bad();
+  const bool categorical = std::memcmp(magic, kMagicCategorical, sizeof kMagic) == 0;
+  if (!categorical && std::memcmp(magic, kMagic, sizeof kMagic) != 0) Parser::Bad();
   const bool has_dist = p.Flag(), has_learner = p.Flag();
   if (has_dist && custom_distribution == nullptr) Invalid("this model needs its custom distribution to be loaded");
   if (has_learner && (custom_learner == nullptr || custom_learner->load == nullptr))
@@ -1288,7 +1342,7 @@ std::unique_ptr<Estimator> Estimator::Load(const std::string& bytes, const ngb_d
     for (intp j = 0; j < e->model.n_params(); j++) {
       it.seeds.push_back(-1);
       if (!has_learner) {
-        it.learners.push_back(std::make_unique<FittedTree>(ReadTreeNodes(&p, static_cast<intp>(it.col_idx.size()))));
+        it.learners.push_back(std::make_unique<FittedTree>(ReadTreeNodes(&p, static_cast<intp>(it.col_idx.size()), categorical)));
         continue;
       }
       const std::string blob = p.S();

@@ -138,6 +138,27 @@ A group runs at the pace of its slowest worker. Adding this second GPU helps
 the slow one and holds back the fast one; distribute over devices of similar
 speed, or for data that does not fit one of them.
 
+### Four cloud machines
+
+`bench/cloud_cluster.sh` (2026-12-27): four spot VMs of 8 threads each (Xeon at
+2.8 GHz, `n2-standard-8`), one worker of the command-line program on each, the
+tracker on the first. Normal / LogScore, 50 features, trees of depth 6, 30
+iterations, seconds in the fit.
+
+| | 1 machine | 2 machines | 4 machines |
+|---|---|---|---|
+| the same 4,000,000 rows, shared out | 46.6 | 24.6 | 17.4 |
+| 2,000,000 rows on every machine | 21.5 | 25.5 | 27.5 |
+
+- Four workers with 250,000 rows each build the model that one process builds
+  from the 1,000,000 rows: the predicted parameters are the same bytes.
+- A worker killed in the middle of a fit: the others ended with an error within
+  six seconds, and so did the tracker.
+- What does not shrink with more machines is the work per tree that does not
+  depend on the rows (finding splits in the histograms, and the exchanges
+  between the workers), which is why 1,000,000 rows gain little: 9.3 s on one
+  machine, 6.3 s on four.
+
 ## SIMD and system libraries
 
 Checked on the Apple M5 Pro (NEON, FP16, DotProd, SME and SME2 present; no SVE)
@@ -172,4 +193,5 @@ element at a time, to keep the reference's bits (see docs/parity.md).
 PYTHONPATH=python python bench/bench_matrix.py --devices cpu,mlx --reference --exact-max-n 1000000
 PYTHONPATH=python python bench/bench_fit.py --n 1000000 --p 50 --methods hist --device cuda --breakdown
 PYTHONPATH=python python bench/bench_device.py --device cuda --n 1000000 --p 20
+bench/cloud_cluster.sh 4 n2-standard-8      # needs the gcloud CLI; creates and deletes four spot VMs
 ```
