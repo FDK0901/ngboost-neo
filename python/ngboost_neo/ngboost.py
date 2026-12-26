@@ -461,9 +461,9 @@ class NGBoost:
         return bool(getattr(self, "base_models", None))
 
     def fit_init_params_to_marginal(self, Y, sample_weight=None, iters=1000):
-        self.init_params = self.Manifold.fit(
-            Y
-        )  # would be best to put sample weights here too
+        # would be best to put sample weights here too
+        params = _native.marginal_fit(self, Y, _native.n_threads(self.n_jobs))
+        self.init_params = self.Manifold.fit(Y) if params is None else params
 
     def _iteration_limit(self, max_iter):
         """The reference stops before iteration i when ``max_iter and i == max_iter``."""
@@ -963,13 +963,11 @@ class NGBoost:
         if spec is not None:
             targets = _native.native_targets(self, spec, Y)
             if has_val and targets is not None:
-                val_targets = _native.native_targets(self, spec, Y_val)
+                val_targets = _native.native_targets(self, spec, Y_val, training=False)
             if targets is None or (has_val and val_targets is None):
                 spec = None
         if spec is not None:
             manifold_spec = dict(spec)
-            # only the exact mode has to reproduce NumPy's linear algebra
-            manifold_spec["exact"] = method == "exact"
             manifold_spec["train"] = targets
             if spec["sampled"]:
                 # the metric is sampled from NumPy's global random state; where the

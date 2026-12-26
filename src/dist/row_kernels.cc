@@ -57,9 +57,21 @@ struct MakeHostKernel {
   }
 };
 
+// HalfNormal for float32 targets, which NumPy squares in float32. (Not part of
+// dist/rows.h: only the exact mode needs it, and that runs on the CPU.)
+struct HalfNormalSingle : rows::HalfNormalLog<HostMath> {
+  void DScore(const double* p, const rows::RowT& t, double* out) const {
+    const double scale = HostMath::Exp(p[0]);
+    const double y2 = static_cast<double>(static_cast<float>(t.y * t.y));
+    out[0] = (scale * scale - y2) / (scale * scale);
+  }
+};
+
 }  // namespace
 
 std::unique_ptr<DistKernel> MakeRowKernel(const KernelSpec& spec) {
+  if (spec.dist == "HalfNormal" && spec.score == "LogScore" && !spec.censored && spec.param == 32.0)
+    return std::make_unique<RowKernel<HalfNormalSingle>>(HalfNormalSingle());
   std::unique_ptr<DistKernel> kernel;
   rows::VisitRow<HostMath>(spec, MakeHostKernel{&kernel});
   return kernel;

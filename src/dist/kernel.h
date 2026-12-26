@@ -57,7 +57,7 @@ struct KernelSpec {
   std::string score;   // "LogScore" or "CRPScore"
   bool censored = false;  // survival form of the score (uses Targets::event)
   intp size = 0;       // K for Categorical, p for MultivariateNormal
-  double param = 0.0;  // a class constant: fixed_df (TFixedDf...), max_df (T)
+  double param = 0.0;  // a class constant: fixed_df (TFixedDf...), max_df (T); 32: float32 targets (HalfNormal)
 };
 
 // Returns null when there is no native kernel for the pair.

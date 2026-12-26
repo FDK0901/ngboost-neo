@@ -19,6 +19,7 @@
 #include "core/device.h"
 #include "core/parallel.h"
 #include "data/features.h"
+#include "dist/start.h"
 #include "dist/kernel.h"
 #include "numerics/lapack.h"
 #include "numerics/npmath.h"
@@ -885,6 +886,25 @@ NB_MODULE(_core, m) {
       "model"_a, "config"_a, "manifold"_a, "learners"_a, "train"_a, "sample_weight"_a.none(),
       "val"_a.none(), "val_weight"_a.none(), "rng_key"_a, "rng_pos"_a, "bridge"_a.none(), "hooks"_a);
 
+  // Dist.fit(Y): (params, whether they are the reference's bits, reached without
+  // a floating-point error).
+  m.def("fit_marginal", [](const std::string& dist, bool censored, intp size, double param, double start_df,
+                           nb::dict targets, int n_threads) {
+    TargetArrays ta = TargetsFromDict(targets);
+    const ngb::TargetStore st = ta.Store();
+    ngb::Targets t;
+    t.y = st.y;
+    t.label = st.label;
+    t.y_dim = st.y_dim;
+    const intp n = static_cast<intp>(ta.y.has_value() ? ta.y->shape(0) : ta.label->shape(0));
+    ngb::StartingFit fit;
+    {
+      nb::gil_scoped_release release;
+      ngb::PoolScope pool(n_threads);
+      fit = ngb::FitMarginal(ngb::KernelSpec{dist, "LogScore", censored, size, param}, t, n, n_threads, start_df);
+    }
+    return nb::make_tuple(CopyToNumpy<double>(fit.params.data(), {fit.params.size()}), fit.exact && !fit.fp_error);
+  }, "dist"_a, "censored"_a, "size"_a, "param"_a, "start_df"_a, "targets"_a, "n_threads"_a = 1);
   // LogScore.metric() of a kernel with a sampled metric, and the state it leaves.
   m.def("mc_metric", [](const std::string& dist, intp size, F64Matrix params, nb::tuple state, int n_threads,
                         bool exact) -> nb::object {

@@ -178,4 +178,4 @@ def test_monte_carlo_metric_distributions_fit_with_same_global_seed(data, name):
     np.random.seed(123)
     neo = ngboost_neo.NGBRegressor(Dist=getattr(ND, name), **common).fit(X, y)
     assert_models_identical(ref, neo, X)
-    assert _report(neo)["distribution"] is False
+    assert _report(neo)["distribution"] is True

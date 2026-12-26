@@ -6,8 +6,11 @@ originals are recorded when a class is created; `unmodified` compares them later
 so a subclass or a monkeypatched method sends the fit down the Python path.
 """
 
+import inspect
+
 _SCORE_METHODS = ("score", "d_score", "metric", "total_score", "grad", "_natural_gradient")
 _ORIGINALS = {}
+_FITS = {}
 
 
 def _score_classes(dist):
@@ -27,6 +30,7 @@ def register(dist):
         for name in _SCORE_METHODS:
             record[(score_cls, name)] = getattr(score_cls, name, None)
     _ORIGINALS[dist] = record
+    _FITS[dist] = inspect.getattr_static(dist, "fit", None)
     return dist
 
 
@@ -42,6 +46,11 @@ def unmodified(dist):
         if current is not original:
             return False
     return True
+
+
+def fit_unmodified(dist):
+    """True if `dist` still has the `fit` it was defined with."""
+    return dist in _FITS and inspect.getattr_static(dist, "fit", None) is _FITS[dist]
 
 
 def manifold_is_standard(est):

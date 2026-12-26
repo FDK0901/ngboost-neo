@@ -106,6 +106,7 @@ def kernel_spec(est, exact=True):
     return {
         "kind": "native",
         "sampled": sampled,
+        "exact": exact,
         "dist": name,
         "score": score,
         "censored": censored,
@@ -114,7 +115,37 @@ def kernel_spec(est, exact=True):
     }
 
 
-def native_targets(est, spec, Y):
+# Distributions whose fit(Y) searches with Nelder-Mead; the native search takes
+# the same steps, several times faster.
+_SEARCHED_FITS = frozenset(("T", "TFixedDf", "TFixedDfFixedVar", "Weibull", "LogitNormal"))
+
+
+def marginal_fit(est, Y, threads):
+    """Dist.fit(Y) from the native code, or None if the class has to do it."""
+    tag = est.Dist.__dict__.get("_ngb_native")
+    if tag is None or tag[0] not in _SEARCHED_FITS:
+        return None
+    if not isinstance(Y, np.ndarray) or Y.dtype != np.float64 or Y.ndim != 1:
+        return None
+    if not _registry.unmodified(est.Dist) or not _registry.fit_unmodified(est.Dist):
+        return None
+    if not _registry.manifold_is_standard(est) or getattr(est, "_dist_class", None) is not est.Dist:
+        return None
+    ensure_numpy_backends()
+    if tag[0] == "Weibull" and np.ptp(Y) <= 1e-12 * abs(np.mean(Y)):
+        return None  # SciPy warns about nearly identical data
+    param = 0.0 if tag[2] is None else float(getattr(est.Dist, tag[2]))
+    start_df = float(getattr(est.Dist, "init_df", 3.0))
+    try:
+        params, exact = _core.fit_marginal(
+            tag[0], False, tag[1], param, start_df, {"y": np.ascontiguousarray(Y)}, threads
+        )
+    except ValueError:
+        return None  # the class raises the reference's error
+    return params if exact else None
+
+
+def native_targets(est, spec, Y, training=True):
     """Targets for the native kernel, or None if Y needs the Python path."""
     Y = np.asarray(Y)
     if spec["censored"]:
@@ -141,7 +172,14 @@ def native_targets(est, spec, Y):
         if Y.size and (Y.min() < 0 or Y.max() >= n_classes):
             return None
         return {"label": np.ascontiguousarray(Y, dtype=np.int64)}
-    if not _exact_real(Y) or (spec["sampled"] and Y.dtype.kind in "ub"):
+    if Y.dtype == np.float32:
+        # A kernel computes in float64. Where NumPy would compute with the targets
+        # alone in float32, the exact mode has to leave them to the class.
+        if spec["exact"] and spec["dist"] in _FLOAT32_CLASSES:
+            return None
+        if training and spec["exact"] and spec["dist"] == "HalfNormal":
+            spec["param"] = 32.0
+    elif not _exact_real(Y) or (spec["sampled"] and Y.dtype.kind in "ub"):
         return None
     if est.multi_output:
         if Y.ndim != 2:
@@ -152,12 +190,16 @@ def native_targets(est, spec, Y):
     return {"y": np.ascontiguousarray(Y, dtype=np.float64)}
 
 
+# np.log(y) and scipy.special.gamma(y) of the generated code, in float32
+_FLOAT32_CLASSES = frozenset(("Beta", "LogitNormal", "NegativeBinomial", "BetaBinomial", "BetaBinomialEstN"))
+
+
 def _exact_real(Y):
     """True when float64 arithmetic on Y equals NumPy's arithmetic on Y as given.
 
     float64 always qualifies. Integers and booleans qualify while they are small
-    enough that NumPy's integer squares and sums stay exact in float64. Other
-    dtypes (float32: NumPy would square in single precision) take the Python path.
+    enough that NumPy's integer squares and sums stay exact in float64. (float32
+    is dealt with by the caller.) Other dtypes take the Python path.
     """
     if Y.dtype == np.float64:
         return True
