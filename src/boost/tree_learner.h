@@ -5,9 +5,11 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 #include "boost/interfaces.h"
 #include "tree/exact/exact_builder.h"
+#include "tree/exact/general_builder.h"
 #include "tree/hist/hist_builder.h"
 
 namespace ngb {
@@ -27,11 +29,27 @@ struct ExactTreeSpec {
   double min_impurity_decrease = 0.0;
   bool has_random_state = false;   // False: random_state is None
   std::uint32_t random_state = 0;  // the integer seed otherwise
+  // Options served by BuildGeneralTree.
+  TreeCriterion criterion = TreeCriterion::kSquaredError;
+  bool random_splitter = false;
+  enum MaxFeatures { kAll = 0, kSqrt = 1, kLog2 = 2, kCount = 3, kFraction = 4 };
+  MaxFeatures max_features = kAll;
+  double max_features_value = 0.0;  // the count or the fraction
+  intp max_leaf_nodes = -1;
+  double ccp_alpha = 0.0;
+  std::vector<std::int8_t> monotonic;  // empty: no constraints
+  bool general() const {
+    return criterion != TreeCriterion::kSquaredError || random_splitter || max_features != kAll ||
+           max_leaf_nodes >= 0 || ccp_alpha != 0.0 || !monotonic.empty();
+  }
 };
 
 // Resolve the spec the way BaseDecisionTree._fit does for n_samples rows.
 ExactTreeParams ResolveExactTreeParams(const ExactTreeSpec& spec, intp n_samples,
                                        const double* sample_weight);
+
+// max_features as a count, for a batch of p columns.
+intp ResolveMaxFeatures(const ExactTreeSpec& spec, intp p);
 
 class FittedTree final : public FittedLearner {
  public:

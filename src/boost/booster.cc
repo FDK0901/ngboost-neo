@@ -302,6 +302,11 @@ FitOutput FitLoop(Model* model, const BoosterConfig& cfg, Manifold* manifold,
     batch.rows = rows;
     batch.col_idx = col_idx.data();
     batch.n_cols = n_cols;
+    SparseMatrix sparse_batch;
+    if (any_native && train.sparse != nullptr) {
+      sparse_batch = train.sparse->Select(rows.idx, nb, col_idx.data(), n_cols);
+      batch.sparse = &sparse_batch;
+    }
     if (any_native && train.features != nullptr) {
       const FeatureMatrix& fm = *train.features;
       batch_cols.resize(static_cast<size_t>(n_cols));

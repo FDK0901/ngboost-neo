@@ -1,7 +1,10 @@
 #include "boost/tree_learner.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "collective/communicator.h"
@@ -10,6 +13,17 @@
 #include "rng/mt19937.h"
 
 namespace ngb {
+
+intp ResolveMaxFeatures(const ExactTreeSpec& spec, intp p) {
+  const double n = static_cast<double>(p);
+  switch (spec.max_features) {
+    case ExactTreeSpec::kSqrt: return std::max<intp>(1, static_cast<intp>(std::sqrt(n)));
+    case ExactTreeSpec::kLog2: return std::max<intp>(1, static_cast<intp>(std::log2(n)));
+    case ExactTreeSpec::kCount: return static_cast<intp>(spec.max_features_value);
+    case ExactTreeSpec::kFraction: return std::max<intp>(1, static_cast<intp>(spec.max_features_value * n));
+    default: return p;
+  }
+}
 
 ExactTreeParams ResolveExactTreeParams(const ExactTreeSpec& spec, intp n_samples,
                                        const double* sample_weight) {
@@ -39,19 +53,52 @@ ExactTreeParams ResolveExactTreeParams(const ExactTreeSpec& spec, intp n_samples
   return p;
 }
 
+namespace {
+
+// The value of the leaf each row reaches. Of sparse features, the columns the
+// tree uses are made dense (absent entries are zeros).
+void PredictTreeAll(const Tree& tree, const DataRef& data, const intp* col_idx, intp n_cols, int n_threads,
+                    double* out) {
+  std::vector<const float*> cols(static_cast<size_t>(n_cols), nullptr);
+  std::vector<std::vector<float>> dense;
+  if (data.sparse != nullptr) {
+    const SparseMatrix& x = *data.sparse;
+    dense.reserve(tree.nodes.size());
+    for (const TreeNode& node : tree.nodes) {
+      if (node.left_child == kTreeLeaf || cols[static_cast<size_t>(node.feature)] != nullptr) continue;
+      dense.emplace_back(static_cast<size_t>(x.n), 0.0f);
+      const size_t c = static_cast<size_t>(col_idx == nullptr ? node.feature : col_idx[node.feature]);
+      for (std::int32_t q = x.indptr[c]; q < x.indptr[c + 1]; q++)
+        dense.back()[static_cast<size_t>(x.indices[static_cast<size_t>(q)])] = x.data[static_cast<size_t>(q)];
+      cols[static_cast<size_t>(node.feature)] = dense.back().data();
+    }
+  } else {
+    for (intp j = 0; j < n_cols; j++)
+      cols[static_cast<size_t>(j)] = data.features->cols[static_cast<size_t>(col_idx[j])];
+  }
+  const float* const* cp = cols.data();
+  ParallelFor(data.n, n_threads, 8192, [&](intp b, intp e) {
+    for (intp i = b; i < e; i++) out[i] = tree.value[static_cast<size_t>(tree.Apply(cp, i))];
+  });
+}
+
+}  // namespace
+
 void FittedTree::PredictBatch(const FitBatch& batch, double* out) const {
+  if (batch.sparse != nullptr) {
+    DataRef ref;
+    ref.n = batch.sparse->n;
+    ref.p = batch.sparse->p;
+    ref.sparse = batch.sparse;
+    PredictTreeAll(tree_, ref, nullptr, ref.p, 1, out);
+    return;
+  }
   tree_.Predict(batch.cols, batch.rows.n, out);
 }
 
 void FittedTree::PredictAll(const DataRef& data, const intp* col_idx, intp n_cols, int n_threads,
                             double* out) const {
-  const FeatureMatrix& fm = *data.features;
-  std::vector<const float*> cols(static_cast<size_t>(n_cols));
-  for (intp j = 0; j < n_cols; j++) cols[static_cast<size_t>(j)] = fm.cols[static_cast<size_t>(col_idx[j])];
-  const float* const* cp = cols.data();
-  ParallelFor(data.n, n_threads, 8192, [&](intp b, intp e) {
-    for (intp i = b; i < e; i++) out[i] = tree_.value[static_cast<size_t>(tree_.Apply(cp, i))];
-  });
+  PredictTreeAll(tree_, data, col_idx, n_cols, n_threads, out);
 }
 
 std::unique_ptr<FittedLearner> ExactTreeLearner::Fit(const FitBatch& batch, const double* g,
@@ -62,25 +109,25 @@ std::unique_ptr<FittedLearner> ExactTreeLearner::Fit(const FitBatch& batch, cons
   MT19937 rs(estimator_seed);
   std::uint32_t rand_r_state = static_cast<std::uint32_t>(rs.RandInt(0, kSkRandRMax));
   ExactTreeParams params = ResolveExactTreeParams(spec_, batch.rows.n, w);
+  if (spec_.general() || batch.sparse != nullptr) {
+    if (!spec_.monotonic.empty() && static_cast<intp>(spec_.monotonic.size()) != batch.n_cols)
+      throw std::invalid_argument("monotonic_cst has shape " + std::to_string(spec_.monotonic.size()) +
+                                  " but the input data X has " + std::to_string(batch.n_cols) + " features.");
+    GeneralTreeParams g_params;
+    g_params.base = params;
+    g_params.criterion = spec_.criterion;
+    g_params.random_splitter = spec_.random_splitter;
+    g_params.max_features = ResolveMaxFeatures(spec_, batch.n_cols);
+    g_params.max_leaf_nodes = spec_.max_leaf_nodes;
+    g_params.ccp_alpha = spec_.ccp_alpha;
+    g_params.monotonic = spec_.monotonic.empty() ? nullptr : spec_.monotonic.data();
+    return std::make_unique<FittedTree>(BuildGeneralTree(batch.cols, batch.sparse, batch.rows.n, batch.n_cols, g, w,
+                                                         batch.missing_mask, g_params, rand_r_state));
+  }
   Tree tree = BuildExactTree(batch.cols, batch.rows.n, batch.n_cols, g, w, batch.missing_mask,
                              batch.sorted, params, rand_r_state, batch.n_threads);
   return std::make_unique<FittedTree>(std::move(tree));
 }
-
-namespace {
-
-void PredictTreeAll(const Tree& tree, const DataRef& data, const intp* col_idx, intp n_cols,
-                    int n_threads, double* out) {
-  const FeatureMatrix& fm = *data.features;
-  std::vector<const float*> cols(static_cast<size_t>(n_cols));
-  for (intp j = 0; j < n_cols; j++) cols[static_cast<size_t>(j)] = fm.cols[static_cast<size_t>(col_idx[j])];
-  const float* const* cp = cols.data();
-  ParallelFor(data.n, n_threads, 8192, [&](intp b, intp e) {
-    for (intp i = b; i < e; i++) out[i] = tree.value[static_cast<size_t>(tree.Apply(cp, i))];
-  });
-}
-
-}  // namespace
 
 std::unique_ptr<FittedLearner> HistTreeLearner::Fit(const FitBatch& batch, const double* g,
                                                     const double* w, std::int64_t) {

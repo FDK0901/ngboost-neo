@@ -177,6 +177,59 @@ _TREE_FREE = frozenset(
         "random_state",
     )
 )
+_CRITERIA = {"squared_error": 0, "absolute_error": 1, "poisson": 2}
+
+
+def _general_options(params):
+    """The options beyond _TREE_FREE as the core takes them, {} if all are at their
+    defaults, None if scikit-learn has to fit the tree (or refuse the value)."""
+    out = {}
+    if params["criterion"] != "squared_error":
+        if not isinstance(params["criterion"], str) or params["criterion"] not in _CRITERIA:
+            return None
+        out["criterion"] = _CRITERIA[params["criterion"]]
+    if params["splitter"] != "best":
+        if params["splitter"] != "random":
+            return None
+        out["random_splitter"] = True
+    mf = params["max_features"]
+    if isinstance(mf, str):
+        if mf not in ("sqrt", "log2"):
+            return None
+        out["max_features_kind"] = 1 if mf == "sqrt" else 2
+    elif _is_int(mf) and mf >= 1:
+        out["max_features_kind"], out["max_features"] = 3, float(mf)
+    elif _is_float(mf) and 0.0 < mf <= 1.0:
+        out["max_features_kind"], out["max_features"] = 4, float(mf)
+    elif mf is not None:
+        return None
+    if params["max_leaf_nodes"] is not None:
+        if not _is_int(params["max_leaf_nodes"]) or params["max_leaf_nodes"] < 2:
+            return None
+        out["max_leaf_nodes"] = int(params["max_leaf_nodes"])
+    ccp = params["ccp_alpha"]
+    if not (isinstance(ccp, numbers.Real) and not isinstance(ccp, bool) and ccp >= 0.0):
+        return None
+    if ccp != 0.0:
+        out["ccp_alpha"] = float(ccp)
+    if params["monotonic_cst"] is not None:
+        cst = np.asarray(params["monotonic_cst"])
+        if cst.ndim != 1 or cst.size == 0 or not np.all(np.isin(cst, (-1, 0, 1))):
+            return None
+        out["monotonic_cst"] = [int(v) for v in cst]
+    return out
+
+
+def _max_features(value, p):
+    """DecisionTreeRegressor.max_features_ for p features."""
+    if value is None:
+        return p
+    if value == "sqrt":
+        return max(1, int(np.sqrt(p)))
+    if value == "log2":
+        return max(1, int(np.log2(p)))
+    return int(value) if _is_int(value) else max(1, int(value * p))
+
 
 
 def _is_int(v):
@@ -199,16 +252,13 @@ def tree_spec(base, method="exact", max_bin=256):
     params = base.get_params(deep=False)
     if set(params) != set(_TREE_DEFAULTS):
         return None
-    for key, value in params.items():
-        if key in _TREE_FREE:
-            continue
-        default = _TREE_DEFAULTS[key]
-        if value is default:
-            continue
-        if type(value) is not type(default) or value != default:
-            return None
+    if params["categorical_features"] is not _TREE_DEFAULTS["categorical_features"]:
+        return None
+    options = _general_options(params)
+    if options is None or (options and method == "hist"):
+        return None
 
-    spec = {"kind": "exact_tree"}
+    spec = {"kind": "exact_tree", **options}
     md = params["max_depth"]
     if md is None:
         spec["max_depth"] = None
@@ -278,7 +328,20 @@ def python_learner_spec(base):
 def make_dataset(token, X, want_features, threads):
     """Wrap X for the core. With want_features, also hand it float32 columns."""
     n, p = X.shape
-    if not want_features or issparse(X):
+    if want_features and issparse(X):
+        ds = _core.Dataset(token, n, p, None, threads)
+        if X.format in ("csr", "csc") and X.has_canonical_format and X.dtype.kind in "fiub" and X.nnz < 2**31:
+            csc = X.tocsc()
+            with np.errstate(over="ignore"):
+                data = np.ascontiguousarray(csc.data, dtype=np.float32)
+            if np.all(np.isfinite(data)):
+                ds.set_sparse(
+                    np.ascontiguousarray(csc.indptr, dtype=np.int32),
+                    np.ascontiguousarray(csc.indices, dtype=np.int32),
+                    data,
+                )
+        return ds
+    if not want_features:
         return _core.Dataset(token, n, p, None, threads)
     Xa = np.asarray(X)
     if Xa.dtype.kind not in "fiub":
@@ -322,7 +385,7 @@ def sklearn_tree_from_native(base, seed, tree_tuple):
     est._categorical_counts = None
     est.n_features_in_ = int(n_features)
     est.n_outputs_ = 1
-    est.max_features_ = int(n_features)
+    est.max_features_ = _max_features(base.max_features, int(n_features))
     est.tree_ = tree
     return est
 

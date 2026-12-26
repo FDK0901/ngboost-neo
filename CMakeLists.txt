@@ -36,6 +36,7 @@ set(NGB_CORE_SOURCES
   src/boost/tree_learner.cc
   src/boost/booster.cc
   src/tree/exact/exact_builder.cc
+  src/tree/exact/general_builder.cc
   src/tree/exact/exact_index.cc
   src/tree/hist/binning.cc
   src/tree/hist/hist_builder.cc

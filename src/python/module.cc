@@ -34,6 +34,8 @@ using ngb::intp;
 namespace {
 
 using F32Matrix = nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
+using F32Vector = nb::ndarray<const float, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+using I32Vector = nb::ndarray<const std::int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
 using F64Matrix = nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
 using F64Vector = nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
 using I64Vector = nb::ndarray<const std::int64_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
@@ -94,13 +96,16 @@ struct PyDataset {
   intp p = 0;
   bool has_features = false;
   ngb::FeatureMatrix features;
+  bool is_sparse = false;
+  ngb::SparseMatrix sparse;
 
   ngb::DataRef Ref(const ngb::HostBridge* host) const {
     ngb::DataRef r;
     r.token = token;
     r.n = n;
     r.p = p;
-    r.features = has_features ? &features : nullptr;
+    r.features = has_features && !is_sparse ? &features : nullptr;
+    r.sparse = is_sparse ? &sparse : nullptr;
     r.host = host;
     return r;
   }
@@ -256,6 +261,14 @@ ngb::ExactTreeSpec TreeSpecFromDict(const nb::dict& d) {
   nb::object rs = d["random_state"];
   s.has_random_state = !rs.is_none();
   if (s.has_random_state) s.random_state = nb::cast<std::uint32_t>(rs);
+  s.criterion = static_cast<ngb::TreeCriterion>(GetOr<int>(d, "criterion", 0));
+  s.random_splitter = GetOr<bool>(d, "random_splitter", false);
+  s.max_features = static_cast<ngb::ExactTreeSpec::MaxFeatures>(GetOr<int>(d, "max_features_kind", 0));
+  s.max_features_value = GetOr<double>(d, "max_features", 0.0);
+  s.max_leaf_nodes = GetOr<intp>(d, "max_leaf_nodes", -1);
+  s.ccp_alpha = GetOr<double>(d, "ccp_alpha", 0.0);
+  if (d.contains("monotonic_cst"))
+    for (nb::handle v : nb::list(d["monotonic_cst"])) s.monotonic.push_back(static_cast<std::int8_t>(nb::cast<int>(v)));
   return s;
 }
 
@@ -386,7 +399,20 @@ NB_MODULE(_core, m) {
            },
            "token"_a, "n"_a, "p"_a, "X"_a.none(), "n_threads"_a = 1)
       .def_prop_ro("has_features", [](const PyDataset& d) { return d.has_features; })
-      .def_prop_ro("exact_safe", [](const PyDataset& d) { return d.has_features && d.features.exact_safe; })
+      // features compressed by column, row indices ascending and unique
+      .def("set_sparse",
+           [](PyDataset& d, I32Vector indptr, I32Vector indices, F32Vector data) {
+             if (static_cast<intp>(indptr.shape(0)) != d.p + 1 || indices.shape(0) != data.shape(0))
+               throw nb::value_error("the sparse matrix has the wrong shape");
+             d.sparse.n = d.n;
+             d.sparse.p = d.p;
+             d.sparse.indptr.assign(indptr.data(), indptr.data() + indptr.shape(0));
+             d.sparse.indices.assign(indices.data(), indices.data() + indices.shape(0));
+             d.sparse.data.assign(data.data(), data.data() + data.shape(0));
+             d.is_sparse = d.has_features = true;
+           })
+      .def_prop_ro("exact_safe",
+                   [](const PyDataset& d) { return d.has_features && (d.is_sparse || d.features.exact_safe); })
       .def_prop_ro("n", [](const PyDataset& d) { return d.n; })
       .def_prop_ro("p", [](const PyDataset& d) { return d.p; });
 
@@ -1045,6 +1071,20 @@ NB_MODULE(_core, m) {
   }, "metric"_a, "grad"_a, "n_threads"_a = 1);
 
   // ---- test hook: one exact tree ------------------------------------------
+  // One tree with any options (the dict of ngboost_neo._native.tree_spec).
+  m.def("fit_tree", [](F32Matrix X, F64Vector y, std::optional<F64Vector> w, nb::dict spec, std::int64_t seed) {
+    const intp n = static_cast<intp>(X.shape(0)), p = static_cast<intp>(X.shape(1));
+    ngb::FeatureMatrix fm = ngb::FeatureMatrix::FromRowMajor(X.data(), n, p, 1);
+    ngb::FitBatch batch;
+    batch.rows.n = n;
+    batch.n_cols = p;
+    batch.cols = fm.cols.data();
+    batch.missing_mask = fm.any_nan ? fm.col_has_nan.data() : nullptr;
+    ngb::ExactTreeLearner learner(TreeSpecFromDict(spec));
+    auto fitted = learner.Fit(batch, y.data(), w.has_value() ? w->data() : nullptr, seed);
+    return nb::make_tuple(NodesBytes(*fitted->tree()), ValuesBytes(*fitted->tree()));
+  }, nb::arg("X"), nb::arg("y"), nb::arg("w").none(), nb::arg("spec"), nb::arg("seed"));
+
   m.def(
       "fit_exact_tree",
       [](F32Matrix X, F64Vector y, std::optional<F64Vector> sample_weight, intp max_depth,

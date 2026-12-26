@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "data/sparse.h"
 #include "data/features.h"
 #include "ngb/config.h"
 #include "tree/tree_model.h"
@@ -36,6 +37,7 @@ struct DataRef {
   intp p = 0;
   const FeatureMatrix* features = nullptr; // native float32 columns, if prepared
   const HostBridge* host = nullptr;        // for learners that are host objects
+  const SparseMatrix* sparse = nullptr;    // sparse float32 features, instead of `features`
 };
 
 // np.average() refuses weights that sum to zero.
@@ -78,6 +80,8 @@ struct FitBatch {
   // Per batch column: null, or the batch row positions in ascending order of a
   // column whose values are all different (see tree/exact/exact_index.h).
   const std::uint32_t* const* sorted = nullptr;
+  // The batch's rows and columns when the features are sparse (cols is null then).
+  const SparseMatrix* sparse = nullptr;
   int n_threads = 1;
   std::uint64_t batch_id = 0;  // changes with every boosting iteration
 };

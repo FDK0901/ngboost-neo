@@ -477,9 +477,8 @@ class NGBoost:
 
     def _predict_dataset(self, X, model, threads):
         """Dataset for prediction, or None when scikit-learn has to see X itself."""
-        want = not issparse(X)
-        ds = _native.make_dataset(_native.PREDICT, X, want, threads)
-        if want and ds.has_features and not ds.exact_safe:
+        ds = _native.make_dataset(_native.PREDICT, X, True, threads)
+        if ds.has_features and not ds.exact_safe:
             return None
         return ds
 
@@ -984,9 +983,15 @@ class NGBoost:
             }
 
         # ---- base learners: native exact tree or the Python estimators ----
-        dense = not issparse(X) and not (has_val and issparse(X_val))
+        # histograms are built from dense columns
+        native_X, native_X_val = X, X_val
+        if method == "hist":
+            if issparse(X):
+                native_X = X.astype(np.float32).toarray()
+            if has_val and issparse(X_val):
+                native_X_val = X_val.astype(np.float32).toarray()
         tree_specs = [
-            _native.tree_spec(base, method, self.max_bin) if (dense and not degenerate) else None
+            _native.tree_spec(base, method, self.max_bin) if not degenerate else None
             for base in base_learners
         ]
         want_features = any(s is not None for s in tree_specs)
@@ -998,12 +1003,12 @@ class NGBoost:
             for learner in model.iteration(i)["learners"]
         )
         train_ds = _native.make_dataset(
-            _native.TRAIN, X, dense and (want_features or has_native_trees), threads
+            _native.TRAIN, native_X, want_features or has_native_trees, threads
         )
         val_ds = None
         if has_val:
             val_ds = _native.make_dataset(
-                _native.VAL, X_val, dense and (want_features or has_native_trees), threads
+                _native.VAL, native_X_val, want_features or has_native_trees, threads
             )
         usable = train_ds.has_features and train_ds.exact_safe
         if has_val:
