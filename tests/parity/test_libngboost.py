@@ -475,10 +475,12 @@ def test_histogram_options(base):
             train(options(tree_method="hist", **bad), dataset(X, y))
 
 
-def test_distributed_equals_one_process():
-    """Without Python in the comparison: workers against one process of the library."""
-    X, y = problem("Gamma", 900)
-    kw = dict(distribution="Gamma", n_estimators=10, learning_rate=0.1, col_sample=0.6, tree_method="hist")
+@pytest.mark.parametrize("name", ["Gamma", "NegativeBinomial", "LogitNormal", "BetaBinomialEstN"])
+def test_distributed_equals_one_process(name):
+    """Without Python in the comparison: workers against one process of the library.
+    Also for the metrics the exact mode samples, which histogram mode takes exactly."""
+    X, y = problem(name, 900)
+    kw = dict(distribution=name, n_estimators=10, learning_rate=0.1, col_sample=0.6, tree_method="hist")
     models = train_together([(X[:400], y[:400]), (X[400:], y[400:])], **kw)
     single = predict(train(options(**kw), dataset(X, y)), X)
     assert all(predict(m, X).tobytes() == single.tobytes() for m in models)

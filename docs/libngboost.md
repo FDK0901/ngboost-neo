@@ -99,6 +99,8 @@ that can start processes can run this: `mpirun`, a Kubernetes job, Slurm, ssh.
 - Trees are histogram trees. With `minibatch_frac=1` the model is the one a single
   process builds with `tree_method=hist` from the same rows, bit for bit when the
   workers score on the CPU (`tests/capi`, `tests/parity/test_libngboost.py`).
+  That includes the four distributions whose metric the exact mode samples:
+  histogram mode computes it without random numbers.
 - The options of worker 0 are used by all workers, except `n_threads`, `device`
   and `verbose`, which are each worker's own. Each worker draws its own row
   subsamples and its own validation split; columns are drawn once for all.

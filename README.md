@@ -50,7 +50,8 @@ metric by Monte Carlo from NumPy's *global* random state. The port makes the
 same draws in the same order and leaves the state where the reference leaves
 it, so call `np.random.seed` for a reproducible fit, as there. `tree_method="hist"`
 does not sample: it takes the mean that the samples estimate exactly, on the
-CPU and on a GPU, so such fits need no seed.
+CPU and on a GPU, so such fits need no seed (but for counts beyond 1e9, see
+`docs/parity.md`).
 
 See [docs/parity.md](docs/parity.md) for how this is achieved and what it
 depends on.
