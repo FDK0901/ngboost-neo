@@ -23,7 +23,10 @@ class _AliasLoader(importlib.abc.Loader):
         self._target = target
 
     def create_module(self, spec):
-        return importlib.import_module(self._target)
+        module = importlib.import_module(self._target)
+        if "_adopt" in globals() and "._" not in self._target:
+            _adopt(module)  # a module first imported through the alias
+        return module
 
     def exec_module(self, module):
         pass
@@ -56,3 +59,28 @@ __version__ = _neo.__reference_version__
 
 for _attr in ("distns", "scores", "learners", "manifold", "helpers", "evaluation", "api", "ngboost"):
     globals()[_attr] = importlib.import_module(_ALIAS + "." + _attr)
+
+
+def _adopt(module):
+    """Classes and functions of a public ngboost_neo module say ``ngboost...``.
+
+    A saved model names its classes by module (pickle by reference; the list of
+    trusted types skops asks for). With this package installed they are the
+    reference's names, so a file written here loads with the reference and with
+    code that trusts ``ngboost.api.NGBRegressor``, and the other way round.
+    Without this package the classes stay ``ngboost_neo...``.
+    """
+    for obj in list(vars(module).values()):
+        name = getattr(obj, "__module__", None)
+        if not isinstance(name, str) or not (isinstance(obj, type) or callable(obj)):
+            continue
+        if (name == _SOURCE or name.startswith(_SOURCE + ".")) and "._" not in name:
+            try:
+                obj.__module__ = _ALIAS + name[len(_SOURCE):]
+            except (AttributeError, TypeError):
+                pass
+
+
+for _name, _module in list(sys.modules.items()):
+    if (_name == _SOURCE or _name.startswith(_SOURCE + ".")) and "._" not in _name:
+        _adopt(_module)

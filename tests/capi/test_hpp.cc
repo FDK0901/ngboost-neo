@@ -189,6 +189,12 @@ int main() {
     const Vec p = model.predict_params(test), mean = model.predict(test);
     CHECK(mean[7] == p[14]);
     CHECK(model.predict_params(test, 10) != p);
+    CHECK(model.predict_params(test, 60) == p && model.predict_params(test, 1000) == p && model.predict_params(test, -5) == p);
+    {  // no iteration: the starting distribution, as the reference's max_iter=0
+      const Vec start = model.predict_params(test, 0), init = model.init_params();
+      CHECK(start.size() == p.size() && start[0] == init[0] && start[1] == init[1] && start[start.size() - 1] == init[1]);
+      CHECK(model.predict(test, 0)[0] == model.predict(test, 0)[5]);
+    }
     const auto dist = model.distribution();
     const Vec q = dist.quantile(p, 0.8), back = dist.cdf(p, q), nll = dist.score(p, b.y);
     double covered = 0, total = 0;
@@ -406,7 +412,7 @@ int main() {
         continue;
       }
       std::vector<double> out(static_cast<std::size_t>(400 * ngb_model_n_params(m)));
-      ngb_model_predict_params(m, test.get(), 0, out.data());
+      ngb_model_predict_params(m, test.get(), -1, out.data());
       ngb_model_free(m);
     }
     CHECK(refused >= 500);

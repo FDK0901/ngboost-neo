@@ -91,7 +91,7 @@ def train(o, d, val=None, dist=None, learner=None, callbacks=None):
     return m
 
 
-def predict(m, X, max_iter=0, what="predict_params", width=None):
+def predict(m, X, max_iter=-1, what="predict_params", width=None):
     d = dataset(X)
     width = width or L.ngb_model_n_params(m)
     out = np.empty((X.shape[0], width))
@@ -235,8 +235,13 @@ def test_missing_weights_survival_and_early_stopping():
     assert L.ngb_model_best_iteration(m) == ref.best_val_loss_itr
     assert predict(m, X).tobytes() == np.ascontiguousarray(ref.pred_param(X)).tobytes()
     assert predict(m, X, 7).tobytes() == np.ascontiguousarray(ref.pred_param(X, max_iter=7)).tobytes()
+    # the reference's max_iter: 0 is the starting distribution, None and anything
+    # that is no iteration's index all iterations
+    for k in (0, 1, len(ref.scalings) - 1, len(ref.scalings), len(ref.scalings) + 3, -1, -7):
+        assert predict(m, X, k).tobytes() == np.ascontiguousarray(ref.pred_param(X, max_iter=k)).tobytes(), k
+    assert predict(m, X, 0, "predict", 1).tobytes() == np.ascontiguousarray(ref.predict(X, max_iter=0)).reshape(-1, 1).tobytes()
     s = C.c_double()
-    ok(L.ngb_model_score(m, dataset(X, y), I64(0), C.byref(s)))
+    ok(L.ngb_model_score(m, dataset(X, y), I64(-1), C.byref(s)))
     assert s.value == -ref.score(X, y)
 
 
@@ -322,7 +327,7 @@ def test_damaged_files():
         refused += code != 0
         if code == 0:
             q = np.empty((len(X), 2))
-            L.ngb_model_predict_params(out, dataset(X), I64(0), ptr(q))
+            L.ngb_model_predict_params(out, dataset(X), I64(-1), ptr(q))
             L.ngb_model_free(out)
     assert refused >= 102
 

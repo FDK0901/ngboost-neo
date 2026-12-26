@@ -490,8 +490,8 @@ wheels = [
 
 [[package]]
 name = "ngboost"
-version = "0.6.1.dev0"
-source = { url = "https://github.com/stanfordmlgroup/ngboost/archive/bfd2e22461fb4619d66b619dd489249d611cca42.tar.gz" }
+version = "0.7.1"
+source = { url = "https://github.com/stanfordmlgroup/ngboost/archive/e332ba64f7c439b3ea80db3c8e0a11ecfb706900.tar.gz" }
 dependencies = [
     { name = "joblib" },
     { name = "lifelines" },
@@ -502,7 +502,7 @@ dependencies = [
     { name = "sympy" },
     { name = "tqdm" },
 ]
-sdist = { hash = "sha256:3628abe7b3f62f3c8656c48386d6fc983dd285e52fcc9d627e3133b49d949821" }
+sdist = { hash = "sha256:96ab942574b81fe7e5918d13a153c2c369f1a8793497cf78e916834f1fb01bd5" }
 
 [package.metadata]
 requires-dist = [
@@ -552,7 +552,7 @@ requires-dist = [
     { name = "hypothesis" },
     { name = "mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'" },
     { name = "nanobind", specifier = ">=3.1.0" },
-    { name = "ngboost", url = "https://github.com/stanfordmlgroup/ngboost/archive/bfd2e22461fb4619d66b619dd489249d611cca42.tar.gz" },
+    { name = "ngboost", url = "https://github.com/stanfordmlgroup/ngboost/archive/e332ba64f7c439b3ea80db3c8e0a11ecfb706900.tar.gz" },
     { name = "ninja", specifier = ">=1.13.2" },
     { name = "numpy" },
     { name = "pandas" },

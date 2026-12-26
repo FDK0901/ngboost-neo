@@ -187,6 +187,33 @@ scikit-learn draws between the smallest and the largest value: the same kind of
 tree, not the same tree. Medians (`criterion="absolute_error"`) and sets of
 categories cannot be read off these histograms.
 
+## The reference is release 0.7.1
+
+The port first followed commit `bfd2e22` of the reference (0.6.1 in
+development). It now follows release 0.7.1 (tag `v0.7.1`, commit `e332ba6`,
+13 commits later): `tools/refenv` installs that release as the oracle, and
+`ngboost_neo.__reference_version__` says so. What changed in the reference,
+and so here, in the Python classes, the native kernels (CPU and GPU), and
+libngboost:
+
+| Reference change | Here |
+|---|---|
+| `Gamma`: the gradient by `log(alpha)` takes `log(beta) + log(Y)`, not `log(1e-10 + beta * Y)` | `GammaLog` in `src/dist/rows.h`. With float32 targets NumPy takes `log(Y)` in float32, so the exact mode leaves such fits to the Python class. |
+| Censored `LogScore` of `Exponential` and `LogNormal`: `logsf` in place of `log(1 - cdf + eps)`; the LogNormal gradient from `exp(logpdf - logsf)` | `ExponLogsf`, `LognormLogsf`, `NormLogsf` transcribe SciPy's `logsf` with its masks. They need `scipy.special.log_ndtr`: SciPy's own code on the CPU, the same algorithm on the GPUs (within 1e-13 of it). |
+| `NormalFixedMean.fit`: the scale around 0, returned as its logarithm, with an optional `sample_weight` | The class, and the library's starting fit (`src/dist/start.cc`). |
+| `max_iter=0` gives the starting distribution; staged predictions return an empty list | `pred_param`, `pred_dist`, `predict`, `predict_proba`, the staged methods. In libngboost `max_iter` has the reference's meaning too: 0 is the starting distribution, a negative number all iterations (0 meant all before). |
+| Staged predictions check their input as `predict` does (lists, DataFrames, sparse) | The same call to `check_array`. |
+| `feature_importances_`: zeros, not NaN, for a parameter whose trees never split | The same division. libngboost did this already. |
+| `load_ngboost_model` and the conversion of old pickles are removed | Removed. |
+
+`tests/parity/test_reference_071.py` holds a test for each of these against the
+reference, with the warnings each raises; `tests/python` is the reference's
+0.7.1 test suite.
+
+Not from the reference, and unchanged by this: the histogram mode's exact
+metrics for the four sampled distributions and its NegativeBinomial forms
+(above), which are this port's own.
+
 ## Known gaps
 
 - A user-supplied base learner whose `predict` returns float32 (XGBoost's
@@ -211,11 +238,9 @@ categories cannot be read off these histograms.
     `line_search`, in both tree methods and in libngboost. Another rule would
     give other models than the reference for every distribution, which is what
     this port promises not to do.
-  - Upstream: checked against ngboost v0.7.1 (2026-12-23, 13 commits after
-    `bfd2e22`, the commit this port follows). `line_search`, `scores.py`,
-    `manifold.py` and `distns/negative_binomial.py` are unchanged there, and
-    the release notes of 0.6.2, 0.7.0 and 0.7.1 do not mention it. It will be
-    fixed here when upstream fixes it, and not before.
+  - Upstream: ngboost v0.7.1 (2026-12-23), the release this port follows, has
+    this `line_search`, and its release notes up to 0.7.1 do not mention the
+    stall. It will be fixed here when upstream fixes it, and not before.
   - Until then: a validation set with `early_stopping_rounds`, or fewer
     iterations.
 
@@ -229,5 +254,7 @@ On Linux aarch64 the build needs GCC 14 or later, or Clang. Older GCC reads
 `-ffp-contract=on` as `off` and cannot compile SciPy's special functions the way
 SciPy's wheels are compiled. The build then says so, and the package checks at
 first use whether the functions its distributions call still return SciPy's bits
-(with GCC 13.3 they do; only `log_ndtr`, which nothing uses, differs); if not,
-the exact mode leaves the affected distributions to their Python classes.
+(with GCC 13.3 they do, except `log_ndtr`); if not, the exact mode leaves the
+affected distributions to their Python classes. `log_ndtr` is checked apart
+from the others, since only LogNormal's log score calls it: with GCC 13.3 that
+score goes to its Python class and everything else stays native.

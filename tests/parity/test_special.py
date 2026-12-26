@@ -94,6 +94,29 @@ def test_the_package_checks_what_its_kernels_use(monkeypatch):
         assert neo.pred_param(X).tobytes() == ref.pred_param(X).tobytes()
 
 
+def test_log_ndtr_is_checked_for_the_kernel_that_uses_it(monkeypatch):
+    """LogNormal's log score calls scipy.special.log_ndtr (the censored part is
+    logsf since the reference's 0.7.1). It is the one function a GCC before 14
+    changes on arm64; where it differs, that score goes to the Python class and
+    every other distribution stays native."""
+    import ngboost
+    import ngboost.distns as RD
+    import ngboost_neo
+    import ngboost_neo.distns as ND
+    from ngboost_neo import _native
+
+    assert _native.log_ndtr_matches() is True
+    monkeypatch.setattr(_native, "_LOG_NDTR_MATCH", False)
+    rng = np.random.RandomState(0)
+    X = rng.randn(200, 4)
+    y = np.exp(X[:, 0] + rng.randn(200))
+    for name, score, native in (("LogNormal", "LogScore", False), ("LogNormal", "CRPScore", True), ("Gamma", "LogScore", True)):
+        fits = [lib.NGBRegressor(Dist=getattr(D, name), Score=getattr(lib.scores, score), n_estimators=5, verbose=False,
+                                 random_state=1).fit(X, y) for lib, D in ((ngboost, RD), (ngboost_neo, ND))]
+        assert fits[1]._state().report["distribution"] is native
+        assert fits[1].pred_param(X).tobytes() == fits[0].pred_param(X).tobytes()
+
+
 def test_polygamma_one_is_zeta_two():
     """scipy.special.polygamma(1, x) is (-1.0)**2 * gamma(2.0) * zeta(2, x)."""
     rng = np.random.RandomState(0)

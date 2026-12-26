@@ -91,7 +91,7 @@ if(NOT NGB_SPECIAL_CONTRACT)
     message(WARNING
       "GCC ${CMAKE_CXX_COMPILER_VERSION} cannot contract multiply-adds within expressions only "
       "(-ffp-contract=on needs GCC 14 or Clang). On arm64 some special functions can then differ "
-      "from SciPy's in the last bit (with GCC 13.3: log_ndtr, which no distribution uses). The "
+      "from SciPy's in the last bit (with GCC 13.3: log_ndtr, which LogNormal's log score uses). The "
       "Python package checks the functions its distributions use when it is first used, and "
       "lets Python score the affected ones in tree_method=\"exact\". libngboost cannot check.")
   else()

@@ -181,5 +181,8 @@ What to know:
 - On Linux aarch64 build with GCC 14 or later, or Clang: older GCC cannot compile
   SciPy's special functions the way SciPy's wheels are compiled.
 - float32 targets are converted to double before anything is computed.
+- `max_iter` in the prediction functions has the reference's meaning: 0 gives the
+  starting distribution, a negative number (the default in C++ and `None` in
+  Rust) all iterations.
 - The Python package's distributed front end is Dask (docs/distributed.md); both use the same
   workers underneath.

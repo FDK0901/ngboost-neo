@@ -671,10 +671,10 @@ impl Model {
         ) -> c_int,
     ) -> Result<Vec<f64>> {
         let mut out = vec![0.0; x.n_rows() * width];
+        // 0 gives the starting distribution, as the reference's max_iter=0
         let iterations = match max_iter {
-            Some(0) => return Err(Error::invalid("max_iter must be at least 1")),
             Some(n) => n as i64,
-            None => 0,
+            None => -1,
         };
         self.custom
             .check(unsafe { f(self.raw(), (x.0).0, iterations, out.as_mut_ptr()) })?;
@@ -684,7 +684,7 @@ impl Model {
     pub fn predict_params(&self, x: &Dataset) -> Result<Vec<f64>> {
         self.fill(x, None, self.n_params(), ffi::ngb_model_predict_params)
     }
-    /// The same after the first `max_iter` iterations.
+    /// The same after the first `max_iter` iterations; 0 gives the starting parameters.
     pub fn predict_params_at(&self, x: &Dataset, max_iter: usize) -> Result<Vec<f64>> {
         self.fill(
             x,

@@ -50,6 +50,7 @@ struct HostMath {
   static double Pow(double x, double y) { return npmath::Pow(x, y); }
   static const rows::ConstantValues& C() { return sp::C(); }
   static double ndtr(double x) { return special::ndtr(x); }
+  static double log_ndtr(double x) { return special::log_ndtr(x); }
   static double sp_expm1(double x) { return special::expm1(x); }  // scipy.special.expm1
   static double xlogy(double x, double y) { return special::xlogy(x, y); }
   static double gammaln(double x) { return special::gammaln(x); }

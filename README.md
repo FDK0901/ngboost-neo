@@ -29,7 +29,8 @@ machine does not have falls back to the CPU with a warning.
 
 ## What "bit for bit" covers
 
-Verified by `tests/parity` (over 1000 tests) against the reference at commit `bfd2e22`
+Verified by `tests/parity` (over 1100 tests) against the reference's release 0.7.1 (tag
+`v0.7.1`, commit `e332ba6`)
 with NumPy 2.5.5, SciPy 1.18.1 and scikit-learn 1.10.0, on macOS arm64, on
 Linux x86-64 (two AVX2 machines, and AVX-512 on a Sapphire Rapids cloud machine)
 and on Linux aarch64 (a Neoverse N1 cloud machine):
@@ -86,7 +87,10 @@ depends on.
 (created on first access), so SHAP's `TreeExplainer`, pickling, `skops` and
 `feature_importances_` work as with the reference. `import ngboost` can be made
 to resolve to this package with the optional `ngboost-neo-compat` package
-(`python/ngboost_compat`).
+(`python/ngboost_compat`). With it the classes also say `ngboost.api.NGBRegressor`
+and so on in saved models, as the reference's do: a pickle or a skops file
+written here loads with the reference, and the reference's load here. The
+reference's unmodified tests pass through it.
 
 ## C, C++ and Rust
 
@@ -151,9 +155,10 @@ PYTHONPATH=python tools/refenv/.venv/bin/python -m pytest tests/hist --device ml
 (cd tests/python && PYTHONPATH=../../python ../../tools/refenv/.venv/bin/python -m pytest . -o addopts="")
 ```
 
-`tests/python` is the reference's own test suite with the import name changed.
-Under scikit-learn 1.10.0 two of its tests (loading pickles written by
-scikit-learn < 1.3) fail in the reference itself and fail here in the same way.
+`tests/python` is the test suite of the reference's release 0.7.1 with the import
+name changed (`tools/port_reference_tests.py` derives it from a clone of the
+reference). It gives what the reference gives for its own tests: 374 passed, 62
+skipped (they need `--slow`), 8 expected failures.
 
 ## Limits to know about
 

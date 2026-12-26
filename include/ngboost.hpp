@@ -399,27 +399,34 @@ class Model {
   bool on_device() const { return ngb_model_on_device(h_.get()) != 0; }
   std::vector<double> train_loss() const { return Loss(ngb_model_train_loss); }
   std::vector<double> val_loss() const { return Loss(ngb_model_val_loss); }
+  // The parameters before the first iteration (n_params values).
+  std::vector<double> init_params() const {
+    std::vector<double> out(static_cast<std::size_t>(n_params()));
+    Rethrow(ngb_model_init_params(h_.get(), out.data()));
+    return out;
+  }
 
-  // rows x n_params; max_iter 0: all iterations.
-  std::vector<double> predict_params(const Dataset& x, std::int64_t max_iter = 0) const {
+  // rows x n_params. max_iter: the number of boosting iterations to use; 0 gives the
+  // starting distribution, a negative number all of them.
+  std::vector<double> predict_params(const Dataset& x, std::int64_t max_iter = -1) const {
     std::vector<double> out(static_cast<std::size_t>(x.rows() * n_params()));
     Rethrow(ngb_model_predict_params(h_.get(), x.get(), max_iter, out.data()));
     return out;
   }
   // The mean (rows x target_dim), or the most likely class.
-  std::vector<double> predict(const Dataset& x, std::int64_t max_iter = 0) const {
+  std::vector<double> predict(const Dataset& x, std::int64_t max_iter = -1) const {
     std::vector<double> out(static_cast<std::size_t>(x.rows() * target_dim()));
     Rethrow(ngb_model_predict(h_.get(), x.get(), max_iter, out.data()));
     return out;
   }
   // rows x n_classes().
-  std::vector<double> predict_proba(const Dataset& x, std::int64_t max_iter = 0) const {
+  std::vector<double> predict_proba(const Dataset& x, std::int64_t max_iter = -1) const {
     std::vector<double> out(static_cast<std::size_t>(x.rows() * n_classes()));
     Rethrow(ngb_model_predict_proba(h_.get(), x.get(), max_iter, out.data()));
     return out;
   }
   // Mean score; lower is better.
-  double score(const Dataset& data, std::int64_t max_iter = 0) const {
+  double score(const Dataset& data, std::int64_t max_iter = -1) const {
     double out = 0;
     Rethrow(ngb_model_score(h_.get(), data.get(), max_iter, &out));
     return out;

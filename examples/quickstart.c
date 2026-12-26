@@ -37,8 +37,8 @@ int main(void) {
   check(ngb_options_set(options, "learning_rate", "0.05"));
   check(ngb_train(options, data, NULL, NULL, NULL, NULL, &model));
 
-  check(ngb_model_predict(model, data, 0, mean));
-  check(ngb_model_predict_params(model, data, 0, params));
+  check(ngb_model_predict(model, data, -1, mean)); /* -1: all iterations */
+  check(ngb_model_predict_params(model, data, -1, params));
   check(ngb_model_dist(model, &dist));
   for (i = 0; i < N; i++) level[i] = 0.9;
   check(ngb_dist_quantile(dist, params, level, N, upper));

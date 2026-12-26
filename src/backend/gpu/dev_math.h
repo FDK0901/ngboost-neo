@@ -44,6 +44,31 @@ struct DevMath {
     const double y = 0.5 * erfc(z);
     return x > 0 ? 1.0 - y : y;
   }
+  // exp(u^2) erfc(u) for u > 0.7: the product while both factors are within a
+  // float's range (Metal computes in pairs of floats), then the asymptotic series
+  //   1 / (u sqrt(pi)) (1 - 1 / (2 u^2) + 3 / (2 u^2)^2 - 15 / (2 u^2)^3 + ...),
+  // whose smallest term at u = 6 is below 1e-15.
+  NGB_HD static double erfcx_tail(double u) {
+    if (u < 6.0) return exp(u * u) * erfc(u);
+    const double r = 1.0 / (2.0 * u * u);
+    double term = 1.0, sum = 1.0, odd = 1.0;
+    int n = 0;
+    while (n < 40) {
+      const double next = -term * odd * r;
+      if (fabs(next) < 1e-17 || fabs(next) >= fabs(term)) break;
+      term = next;
+      sum = sum + term;
+      odd = odd + 2.0;
+      n = n + 1;
+    }
+    return sum / (u * 1.7724538509055160273);
+  }
+  // scipy.special.log_ndtr (xsf): log(erfcx(-t) / 2) - t^2 below -1, log1p(-erfc(t) / 2) from there
+  NGB_HD static double log_ndtr(double x) {
+    const double t = x * 0.70710678118654752440;
+    if (x < -1.0) return log(erfcx_tail(-t) / 2.0) - t * t;
+    return log1p(-erfc(t) / 2.0);
+  }
   NGB_HD static double sp_expm1(double x) { return expm1(x); }
   // scipy.special.xlogy: 0 where x == 0 and y is not nan
   NGB_HD static double xlogy(double x, double y) { return (x == 0.0 && !(y != y)) ? 0.0 : x * log(y); }

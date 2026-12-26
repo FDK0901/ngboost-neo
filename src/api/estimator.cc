@@ -988,8 +988,15 @@ void FitWith(Estimator* self, Communicator* comm, const Dataset& train_in, const
 void Estimator::PredictParams(const Dataset& x, intp max_iter, int n_threads, double* out) const {
   if (x.p != n_features)
     Invalid("the data has " + std::to_string(x.p) + " features, the model " + std::to_string(n_features));
-  if (max_iter < 0) Invalid("max_iter cannot be negative");
-  PredParam(model, learning_rate, RefOf(x, 0), max_iter, n_threads, out);
+  // As NGBoost.pred_param stops before iteration i when i == max_iter: 0 gives
+  // the starting parameters, a negative number all iterations (None there).
+  if (max_iter == 0) {
+    const intp k = model.n_params();
+    for (intp i = 0; i < x.n; i++)
+      for (intp j = 0; j < k; j++) out[i * k + j] = model.init_params[static_cast<size_t>(j)];
+    return;
+  }
+  PredParam(model, learning_rate, RefOf(x, 0), max_iter < 0 ? 0 : max_iter, n_threads, out);
 }
 
 double Estimator::Score(const Dataset& data, intp max_iter, int n_threads) const {

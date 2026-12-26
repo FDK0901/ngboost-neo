@@ -202,7 +202,8 @@ NGB_API int64_t ngb_model_val_loss(const ngb_model* model, double* out, int64_t 
 /* n_params values: the parameters before the first iteration. */
 NGB_API int ngb_model_init_params(const ngb_model* model, double* out);
 
-/* max_iter: use only the first iterations; 0: all. */
+/* max_iter: how many boosting iterations to use, as the reference's max_iter: 0 gives the
+ * starting distribution; a negative number, or one beyond the model's iterations, all of them. */
 NGB_API int ngb_model_predict_params(const ngb_model* model, const ngb_dataset* data, int64_t max_iter, double* out);
 /* The mean (n_rows x target_dim), or the most likely class. */
 NGB_API int ngb_model_predict(const ngb_model* model, const ngb_dataset* data, int64_t max_iter, double* out);

@@ -68,6 +68,12 @@ def _probed_tag(dist):
 
 
 _SPECIAL_MATCH = None  # do the kernels' special functions return scipy.special's bits here?
+_LOG_NDTR_MATCH = None  # and scipy.special.log_ndtr, which one kernel calls?
+
+# The kernel that calls scipy.special.log_ndtr: LogNormal's log score, whose
+# censored part is logsf since the reference's 0.7.1. It is checked apart from the
+# others, since it is the one function a GCC before 14 changes on arm64.
+_USES_LOG_NDTR = frozenset((("LogNormal", "LogScore"),))
 
 # Kernels that call no special function.
 _NO_SPECIAL = frozenset(
@@ -136,6 +142,33 @@ def special_functions_match():
     return _SPECIAL_MATCH
 
 
+def log_ndtr_matches():
+    """Whether log_ndtr returns scipy.special's bits (see special_functions_match)."""
+    global _LOG_NDTR_MATCH  # pylint: disable=global-statement
+    if _LOG_NDTR_MATCH is None:
+        import scipy.special as sc  # pylint: disable=import-outside-toplevel
+
+        rng = np.random.RandomState(20261227)
+        x = np.concatenate([rng.randn(4096) * 3, rng.uniform(-40, 40, 4096), -np.exp(rng.uniform(0, 12, 4096)),
+                            rng.randn(4096) * 1e-6, [0.0, -0.0, 1.0, -1.0, np.inf, -np.inf, np.nan, 1e300, -1e300]])
+        with warnings.catch_warnings(), np.errstate(all="ignore"):
+            warnings.simplefilter("ignore")
+            got = np.asarray(_core.special_apply("log_ndtr", np.ascontiguousarray(x), None))
+            want = np.asarray(sc.log_ndtr(x), dtype=np.float64)
+        same = (got.view(np.uint64) == want.view(np.uint64)) | (np.isnan(got) & np.isnan(want))
+        _LOG_NDTR_MATCH = bool(same.all())
+        if not _LOG_NDTR_MATCH:
+            warnings.warn(
+                "This build of ngboost_neo computes scipy.special.log_ndtr with last bits "
+                'that differ from SciPy\'s, so with tree_method="exact" the log score of '
+                "LogNormal is computed by its Python class: correct, but slower. Building "
+                "with GCC 14 or later, or Clang, avoids this.",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+    return _LOG_NDTR_MATCH
+
+
 def kernel_spec(est, exact=True):
     """Describe the native kernel for est.Dist / est.Score, or return None.
 
@@ -167,6 +200,8 @@ def kernel_spec(est, exact=True):
         return None
     name, size, param_attr = tag
     if exact and (name, score) not in _NO_SPECIAL and not special_functions_match():
+        return None
+    if exact and (name, score) in _USES_LOG_NDTR and not log_ndtr_matches():
         return None
     param = 0.0 if param_attr is None else float(getattr(dist, param_attr))
     censored = "censored_scores" in dist.__dict__
@@ -264,8 +299,9 @@ def native_targets(est, spec, Y, training=True):
     return {"y": np.ascontiguousarray(Y, dtype=np.float64)}
 
 
-# np.log(y) and scipy.special.gamma(y) of the generated code, in float32
-_FLOAT32_CLASSES = frozenset(("Beta", "LogitNormal", "NegativeBinomial", "BetaBinomial", "BetaBinomialEstN"))
+# np.log(y) and scipy.special.gamma(y) of the generated code, in float32; np.log(Y)
+# in Gamma's gradient (since the reference's 0.7.1)
+_FLOAT32_CLASSES = frozenset(("Beta", "LogitNormal", "NegativeBinomial", "BetaBinomial", "BetaBinomialEstN", "Gamma"))
 
 
 def _exact_real(Y):

@@ -130,8 +130,10 @@ def test_float32_targets(name, score):
     ref, neo = out
     assert ref.evals_result == neo.evals_result
     assert ref.pred_param(X).tobytes() == neo.pred_param(X).tobytes()
-    generated = name in ("Beta", "LogitNormal", "NegativeBinomial", "BetaBinomialEstN")
-    assert neo._state().report["distribution"] is not generated
+    # these take a logarithm (or a gamma function) of the float32 targets alone, which
+    # NumPy computes in float32: the class does it
+    by_class = name in ("Beta", "LogitNormal", "NegativeBinomial", "BetaBinomialEstN", "Gamma")
+    assert neo._state().report["distribution"] is not by_class
 
 
 def test_halfnormal_mixed_precision():

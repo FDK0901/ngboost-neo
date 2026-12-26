@@ -466,14 +466,14 @@ class NGBoost:
         self.init_params = self.Manifold.fit(Y) if params is None else params
 
     def _iteration_limit(self, max_iter):
-        """The reference stops before iteration i when ``max_iter and i == max_iter``."""
-        if not max_iter:
-            return 0
+        """The number of boosting iterations a prediction uses, None for all of them.
+        The reference stops before iteration i when
+        ``max_iter is not None and i == max_iter``: 0 gives the starting parameters."""
         n_iter = min(len(self.base_models), len(self.scalings), len(self.col_idxs))
         for i in range(n_iter):
-            if i == max_iter:
+            if max_iter is not None and i == max_iter:
                 return i
-        return 0
+        return None
 
     def _predict_dataset(self, X, model, threads):
         """Dataset for prediction, or None when scikit-learn has to see X itself."""
@@ -495,6 +495,9 @@ class NGBoost:
             return np.ones((X.shape[0], self.Manifold.n_params)) * self.init_params
         threads = _native.n_threads(self.n_jobs)
         limit = max_iter if staged else self._iteration_limit(max_iter)
+        if not staged and limit == 0:
+            # no base learner sees X
+            return np.ones((X.shape[0], self.Manifold.n_params)) * self.init_params
         model, bridge = self._sync_native()
         ds = self._predict_dataset(X, model, threads)
         p = X.shape[1]
@@ -676,6 +679,12 @@ class NGBoost:
 
         Output:
             A fit NGBRegressor object
+
+        With a validation set, fit stores the validation loss of each boosting iteration
+        in evals_result["val"]. It sets best_val_loss_itr to the 0-based index of the
+        iteration with the lowest validation loss. The model at that iteration has
+        best_val_loss_itr + 1 trees. To predict with it, pass
+        max_iter=best_val_loss_itr + 1 to predict or pred_dist.
         """
 
         # Rebuild from Dist and Score so that changes from set_params take effect
@@ -750,6 +759,14 @@ class NGBoost:
 
         Output:
             A fit NGBRegressor object
+
+        With a validation set, partial_fit stores the validation loss of each boosting
+        iteration of this call in evals_result["val"]. It sets best_val_loss_itr to the
+        0-based index of the iteration with the lowest validation loss. The index counts
+        all the trees of the model, including the trees from earlier calls. The model at
+        that iteration has best_val_loss_itr + 1 trees. To predict with it, pass
+        max_iter=best_val_loss_itr + 1 to predict or pred_dist. If the model had trees
+        before this call, best_val_loss_itr is not an index into evals_result["val"].
         """
 
         if len(self.base_models) != len(self.scalings) or len(self.base_models) != len(
@@ -1498,6 +1515,10 @@ class NGBoost:
         Output:
             A list of NGBoost distribution objects, one per boosting stage up to max_iter
         """
+        X = check_array(X, accept_sparse=True, ensure_all_finite="allow-nan")
+        predictions = []
+        if max_iter == 0:
+            return predictions
         m, n = X.shape
         # the reference stops after stage i (counted from 1) when
         # ``max_iter and i == max_iter``
@@ -1587,8 +1608,12 @@ class NGBoost:
         all_params_importances = np.average(
             all_params_importances, axis=1, weights=self.scalings
         )
-        return all_params_importances / np.sum(
-            all_params_importances, axis=1, keepdims=True
+        totals = np.sum(all_params_importances, axis=1, keepdims=True)
+        return np.divide(
+            all_params_importances,
+            totals,
+            out=np.zeros_like(all_params_importances),
+            where=totals != 0,
         )
 
     def _get_feature_importance(self, tree, tree_index):

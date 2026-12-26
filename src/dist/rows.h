@@ -80,7 +80,7 @@ NGB_HD inline double Sign(double x) {
 // Where the standardised value z falls. A density then reads
 //   if (where != kInside) return <value outside>; return <formula at z>;
 // (written out rather than passed as a closure: Metal has no closures).
-enum Where { kInside = 0, kInvalid = 1, kOutside = 2, kAbove = 3 };
+enum Where { kInside = 0, kInvalid = 1, kOutside = 2, kAbove = 3, kBelow = 4 };
 
 // `open_support` is for the distributions that alias _support_mask to
 // _open_support_mask (lognorm does): their density is taken as 0 at a and b.
@@ -100,6 +100,16 @@ NGB_HD inline int CdfWhere(double z, double scale, bool argcheck, double a, doub
 NGB_HD inline double LogpdfOutside(int where) { return where == kInvalid ? kNaN : -kInf; }
 NGB_HD inline double PdfOutside(int where) { return where == kInvalid ? kNaN : 0.0; }
 NGB_HD inline double CdfOutside(int where) { return where == kInvalid ? kNaN : (where == kAbove ? 1.0 : 0.0); }
+// rv_continuous.logsf: nan for invalid arguments, 0 at and below the lower end
+// of the support (cond2 = cond0 & (x <= _a)), -inf at and above the upper end.
+NGB_HD inline int LogsfWhere(double z, double scale, bool argcheck, double a, double b) {
+  bool cond0 = argcheck && (scale > 0);
+  bool cond1 = (a < z) && (z < b) && (scale > 0);
+  if (!cond0 || IsNan(z)) return kInvalid;
+  if (z <= a) return kBelow;
+  return cond1 ? kInside : kOutside;
+}
+NGB_HD inline double LogsfOutside(int where) { return where == kInvalid ? kNaN : (where == kBelow ? 0.0 : -kInf); }
 
 // _norm_logpdf(z) = -z**2 / 2.0 - _norm_pdf_logC
 template <class M>
@@ -133,6 +143,14 @@ NGB_HD inline double NormCdf(double x, double loc, double scale) {
   int at = CdfWhere(z, scale, true, -kInf, kInf);
   if (at != kInside) return CdfOutside(at);
   return M::ndtr(z);
+}
+// norm_gen._logsf: _norm_logsf(x) = _norm_logcdf(-x) = sc.log_ndtr(-x)
+template <class M>
+NGB_HD inline double NormLogsf(double x, double loc, double scale) {
+  double z = (x - loc) / scale;
+  int at = LogsfWhere(z, scale, true, -kInf, kInf);
+  if (at != kInside) return LogsfOutside(at);
+  return M::log_ndtr(-z);
 }
 // sp.stats.norm.pdf(z), sp.stats.norm.cdf(z): loc = 0, scale = 1
 template <class M>
@@ -291,6 +309,15 @@ NGB_HD inline double LognormCdf(double t, double s, double scale) {
   return M::ndtr(M::Log(z) / s);
 }
 
+// lognorm_gen._logsf: _norm_logsf(np.log(x) / s), and _norm_logsf(x) is log_ndtr(-x)
+template <class M>
+NGB_HD inline double LognormLogsf(double t, double s, double scale) {
+  double z = (t - 0.0) / scale;
+  int at = LogsfWhere(z, scale, s > 0, 0.0, kInf);
+  if (at != kInside) return LogsfOutside(at);
+  return M::log_ndtr(-(M::Log(z) / s));
+}
+
 template <class M>
 struct LogNormalLog {
   enum { kMaxK = 2 };
@@ -299,17 +326,15 @@ struct LogNormalLog {
     double mu = p[0];
     double sigma = M::Exp(p[1]);
     double scale = M::Exp(mu);
-    double e = static_cast<double>(t.event);
-    double one_minus_e = static_cast<double>(1 - t.event);
+    // -np.where(E, self.dist.logpdf(T), self.dist.logsf(T)): both are computed
     double T = t.y;
-    double cens = one_minus_e * M::Log(1 - LognormCdf<M>(T, sigma, scale) + kLogNormalEps);
-    double uncens = e * LognormLogpdf<M>(T, sigma, scale);
-    return -(cens + uncens);
+    double logpdf = LognormLogpdf<M>(T, sigma, scale);
+    double logsf = LognormLogsf<M>(T, sigma, scale);
+    return -(t.event ? logpdf : logsf);
   }
   NGB_HD void DScore(const double* p, const RowT& t, double* out) const {
     double mu = p[0];
     double sigma = M::Exp(p[1]);
-    double scale = M::Exp(mu);
     double e = static_cast<double>(t.event);
     double one_minus_e = static_cast<double>(1 - t.event);
     double T = t.y;
@@ -318,9 +343,10 @@ struct LogNormalLog {
     double s2 = sigma * sigma;
     double du0 = (mu - lT) / s2;
     double du1 = 1 - ((mu - lT) * (mu - lT)) / s2;
-    double denom = 1 - LognormCdf<M>(T, sigma, scale) + kLogNormalEps;
-    double dc0 = -NormPdf<M>(lT, mu, sigma) / denom;
-    double dc1 = -Z * NormPdf01<M>(Z) / denom;
+    // hazard = np.exp(sp.stats.norm.logpdf(Z) - sp.stats.norm.logsf(Z))
+    double hazard = M::Exp(NormLogpdf<M>(Z, 0.0, 1.0) - NormLogsf<M>(Z, 0.0, 1.0));
+    double dc0 = -hazard / sigma;
+    double dc1 = -Z * hazard;
     out[0] = one_minus_e * dc0 + e * du0;
     out[1] = one_minus_e * dc1 + e * du1;
   }
@@ -379,8 +405,6 @@ struct LogNormalCrpsRow {
 
 // ---- Exponential: params = (log scale); scipy expon(scale=scale) ---------------
 
-constexpr double kExponEps = 1e-10;
-
 template <class M>
 NGB_HD inline double ExponLogpdf(double t, double scale) {
   double z = (t - 0.0) / scale;
@@ -395,19 +419,26 @@ NGB_HD inline double ExponCdf(double t, double scale) {
   if (at != kInside) return CdfOutside(at);
   return -M::sp_expm1(-z);
 }
+// expon_gen._logsf: -x
+template <class M>
+NGB_HD inline double ExponLogsf(double t, double scale) {
+  double z = (t - 0.0) / scale;
+  int at = LogsfWhere(z, scale, true, 0.0, kInf);
+  if (at != kInside) return LogsfOutside(at);
+  return -z;
+}
 
 template <class M>
 struct ExponentialLog {
   enum { kMaxK = 1 };
   NGB_HD int n_params() const { return 1; }
   NGB_HD double Score(const double* p, const RowT& t) const {
+    // -np.where(E, self.dist.logpdf(T), self.dist.logsf(T)): both are computed
     double scale = M::Exp(p[0]);
-    double e = static_cast<double>(t.event);
-    double one_minus_e = static_cast<double>(1 - t.event);
     double T = t.y;
-    double cens = one_minus_e * M::Log(1 - ExponCdf<M>(T, scale) + kExponEps);
-    double uncens = e * ExponLogpdf<M>(T, scale);
-    return -(cens + uncens);
+    double logpdf = ExponLogpdf<M>(T, scale);
+    double logsf = ExponLogsf<M>(T, scale);
+    return -(t.event ? logpdf : logsf);
   }
   NGB_HD void DScore(const double* p, const RowT& t, double* out) const {
     double scale = M::Exp(p[0]);
@@ -525,8 +556,6 @@ struct HalfNormalLog {
 };
 
 // ---- Gamma: params = (log alpha, log beta); scipy gamma(a=alpha, loc=0, scale=1/beta)
-constexpr double kGammaEps = 1e-10;
-
 template <class M>
 struct GammaLog {
   enum { kMaxK = 2 };
@@ -544,7 +573,7 @@ struct GammaLog {
     double alpha = M::Exp(p[0]);
     double beta = M::Exp(p[1]);
     double y = t.y;
-    out[0] = alpha * (M::digamma(alpha) - M::Log(kGammaEps + beta * y));
+    out[0] = alpha * (M::digamma(alpha) - M::Log(beta) - M::Log(y));
     out[1] = (beta * y) - alpha;
   }
   NGB_HD void Metric(const double* p, double* m) const {

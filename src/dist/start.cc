@@ -502,7 +502,7 @@ StartingFit FitMarginal(const KernelSpec& spec, const Targets& t, intp n, int n_
   } else if (name == "NormalFixedVar") {
     out = {d.Mean()};
   } else if (name == "NormalFixedMean") {
-    out = {NormalScale(&d, d.Mean())};  // the reference does not take the logarithm
+    out = {Log(NormalScale(&d, 0.0))};  // norm.fit(Y, floc=0): the mean is fixed at 0
   } else if (name == "LogNormal") {
     if (d.Min() <= 0) Refuse("the log-normal distribution needs targets > 0");
     const Vec logs = d.Map([](double v) { return Log(v); });

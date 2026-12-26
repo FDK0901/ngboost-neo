@@ -31,6 +31,6 @@ dependencies = [
 package = false
 
 [tool.uv.sources]
-# The reference at commit bfd2e22 ("Fix the starting fit of Cauchy and
-# CauchyFixedVar (#450)"), as an archive so that machines without git can sync.
-ngboost = { url = "https://github.com/stanfordmlgroup/ngboost/archive/bfd2e22461fb4619d66b619dd489249d611cca42.tar.gz" }
+# The reference at release 0.7.1 (tag v0.7.1, commit e332ba6), as an archive of
+# that commit so that machines without git can sync.
+ngboost = { url = "https://github.com/stanfordmlgroup/ngboost/archive/e332ba64f7c439b3ea80db3c8e0a11ecfb706900.tar.gz" }
