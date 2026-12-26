@@ -378,6 +378,27 @@ def test_histogram_mode_draws_no_samples(name):
     assert fit("exact", 1).tobytes() != fit("exact", 2).tobytes()
 
 
+def test_histogram_mode_samples_where_the_counts_cannot_be_summed():
+    """A negative binomial with a mean of exp(25): more counts carry weight than the
+    sum takes, so the metric is sampled as in the exact mode. On a GPU the device
+    reports such rows and the CPU computes that step."""
+    X, y = problem("NegativeBinomial", 600)
+    kw = dict(distribution="NegativeBinomial", n_estimators=4, init_params="25,0", tree_method="hist")
+
+    def fit(seed, **more):
+        m = train(options(sampling_seed=seed, **kw, **more), dataset(X, y))
+        return m, predict(m, X)
+
+    one, other = fit(1)[1], fit(2)[1]
+    assert np.isfinite(one).all() and one.tobytes() != other.tobytes()
+    assert fit(1)[1].tobytes() == one.tobytes()
+    for d in (b"cuda", b"rocm"):
+        if L.ngb_device_available(d):
+            m, got = fit(1, device=d.decode())
+            assert L.ngb_model_on_device(m) and np.isfinite(got).all()
+            assert np.abs(got - one).max() < 0.5  # the same start, four small steps with sampled metrics
+
+
 def train_together(shards, **kw):
     """One library worker per shard (threads here), joined by a tracker."""
     import threading

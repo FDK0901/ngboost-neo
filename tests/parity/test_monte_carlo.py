@@ -93,9 +93,9 @@ def test_refused_parameters_go_to_the_class(name):
 @pytest.mark.parametrize("name", NAMES)
 def test_fast_mode(name):
     """Histogram mode takes the mean that the samples estimate exactly: no random
-    numbers, the same model on any number of threads, and on average the loss of
-    the exact mode (whose loss moves by up to 0.15 with the seed, as the
-    reference's does)."""
+    numbers, the same model on any number of threads, and after these 40
+    iterations a held-out likelihood that is not below that of the sampled exact
+    mode (which moves with the seed, as the reference's does)."""
     import ngboost_neo
     import ngboost_neo.distns as ND
 
@@ -111,8 +111,23 @@ def test_fast_mode(name):
     assert one.pred_param(X).tobytes() == many.pred_param(X).tobytes() == other.pred_param(X).tobytes()
     assert np.random.get_state()[1].tobytes() == np.random.RandomState(2).get_state()[1].tobytes()  # untouched
     exact = np.array([fit(s, tree_method="exact").score(X[2000:], y[2000:]) for s in range(6)])
-    # (not worse: the exact mean is the better metric, so it may well be better)
+    # (score() is the mean log-likelihood: higher is better)
     assert one.score(X[2000:], y[2000:]) > exact.mean() - max(4 * exact.std(ddof=1), 0.02)
+
+
+def test_logitnormal_in_histogram_mode_is_normal_on_the_logit_scale():
+    """LogitNormal for y is Normal for logit(y): the same gradient and, with the
+    exact metric, the same natural gradient, so the same trees and steps. (The two
+    classes find their starting points differently, to about 1e-5.)"""
+    import ngboost_neo
+    import ngboost_neo.distns as ND
+
+    X, y = problem("LogitNormal", 2000)
+    kw = dict(n_estimators=40, learning_rate=0.05, verbose=False, random_state=0, tree_method="hist")
+    a = ngboost_neo.NGBRegressor(Dist=ND.LogitNormal, **kw).fit(X, y)
+    b = ngboost_neo.NGBRegressor(Dist=ND.Normal, **kw).fit(X, np.log(y / (1 - y)))
+    assert np.abs(np.array(a.init_params) - np.array(b.init_params)).max() < 1e-3
+    assert np.abs(a.pred_param(X) - b.pred_param(X)).max() < 1e-3
 
 
 @pytest.mark.parametrize("name,size", [("LogitNormal", 0), ("NegativeBinomial", 0), ("BetaBinomial", 1), ("BetaBinomialEstN", 0)])
@@ -163,3 +178,60 @@ def test_negative_binomial_metric_for_every_shape(log_mean, log_size):
         assert (np.abs(got[0] - want) <= 2e-5 * scale + 1e-9).all()
     else:
         assert abs(got[0][0, 0] - want[0, 0]) <= 2e-5 * want[0, 0] + 1e-9
+
+
+def test_negative_binomial_metric_against_its_closed_form_part():
+    """Two of the three entries are known: the mean of the squared gradient by
+    log(mean) is mean * size / (size + mean), and the two gradients are
+    uncorrelated. Over twelve orders of magnitude, with sizes that make it a
+    Poisson distribution. Where a billion counts would not hold the weight, the
+    metric is not computed (and the fit samples, as the exact mode does)."""
+    computed = 0
+    for mean in (1e-3, 1.0, 1e3, 1e6, 1e8, 3e8, 1e9, 1e12):
+        for size in (1e-3, 0.5, 100.0, 1e6, 1e10, 1e13, 1e20, 1e60):
+            p = np.array([[np.log(mean), np.log(size)]])
+            got = _core.kernel_eval("NegativeBinomial", "LogScore", False, 0, 0.0, p, {"y": np.zeros(1)}, "expected_metric")
+            sigma = np.sqrt(mean * (1 + mean / size))
+            if mean + 40 * max(sigma, 1 + mean / size) + 41 >= 1e9:
+                assert got is None, (mean, size)
+                continue
+            computed += 1
+            m, want = got[0], mean * size / (size + mean)
+            assert abs(m[0, 0] - 1e-8 - want) <= 2e-6 * want, (mean, size)
+            if size <= 100:  # (beyond that the gradient by the size is rounding noise, in the reference too)
+                assert abs(m[0, 1]) <= 2e-6 * np.sqrt(m[0, 0] * m[1, 1]), (mean, size)
+            assert m[1, 1] >= 1e-8 and m[0, 1] == m[1, 0]
+    assert computed >= 40
+
+
+def test_beta_binomial_metric_for_many_trials():
+    """With many trials and large alpha and beta the weights are those of a binomial
+    distribution. Against the sum over every count. (The numbers of trials have a
+    fractional part: the class samples with floor(n), and the last count alone
+    carries a good part of the metric, so n and floor(n) must not be confused.)"""
+    import scipy.special as sc
+    import scipy.stats as st
+
+    for a, b, n in ((0.7, 1.9, 2000.5), (300.0, 40.0, 50000.5), (1e7, 3e7, 400.5), (1e12, 1e12, 3000.5), (0.01, 0.02, 100000.5)):
+        p = np.array([[np.log(a), np.log(b), np.log(n)]])
+        got = _core.kernel_eval("BetaBinomialEstN", "LogScore", False, 0, 0.0, p, {"y": np.zeros(1)}, "expected_metric")
+        assert got is not None
+        c = np.floor(n)
+        y = np.arange(c + 1.0)
+        logw = -sc.gammaln(y + 1) - sc.gammaln(c - y + 1) + sc.betaln(y + a, c - y + b) - sc.betaln(a, b) + sc.gammaln(c + 1)
+        if a > 1e6:  # the binomial limit, where betaln has no digits left
+            logw = st.binom.logpmf(y, c, a / (a + b))
+        w = np.exp(logw - logw.max())
+        g = np.stack([
+            a * (sc.digamma(a) - sc.digamma(y + a) - sc.digamma(a + b) + sc.digamma(n + a + b)),
+            b * (sc.digamma(b) - sc.digamma(a + b) - sc.digamma(n - y + b) + sc.digamma(n + a + b)),
+            n * (-sc.digamma(n + 1) + sc.digamma(n - y + 1) - sc.digamma(n - y + b) + sc.digamma(n + a + b)),
+        ])
+        want = (g * w) @ g.T / w.sum() + 1e-8 * np.eye(3)
+        scale = np.sqrt(np.outer(np.diag(want), np.diag(want)))
+        if a > 1e6:  # (digamma differences of huge arguments are rounding noise: the entry of n alone)
+            assert abs(got[0][2, 2] - want[2, 2]) <= 1e-4 * want[2, 2], (a, b, n, got[0], want)
+            continue
+        assert (np.abs(got[0] - want) <= 2e-5 * scale + 1e-9).all(), (a, b, n, got[0], want)
+    far = np.array([[0.0, 0.0, np.log(3e9)]])
+    assert _core.kernel_eval("BetaBinomialEstN", "LogScore", False, 0, 0.0, far, {"y": np.zeros(1)}, "expected_metric") is None

@@ -97,7 +97,7 @@ def _dist(name):
 RTOL = {"T": 1e-3, "BetaBernoulli": 1e-4}
 
 
-def assert_same_model(dev, cpu, X, rtol=1e-7):
+def assert_same_model(dev, cpu, X, rtol=1e-7, atol=1e-10):
     """The same trees (structure and split points), step sizes, and parameters
     that agree to the rounding of the device's elementary functions."""
     assert dev._state().report["on_device"] is True
@@ -109,8 +109,8 @@ def assert_same_model(dev, cpu, X, rtol=1e-7):
             na, nb = ta.tree_.__getstate__()["nodes"], tb.tree_.__getstate__()["nodes"]
             for field in ("left_child", "right_child", "feature", "threshold", "n_node_samples", "missing_go_to_left"):
                 assert (na[field] == nb[field]).all(), field
-            np.testing.assert_allclose(ta.tree_.value, tb.tree_.value, rtol=rtol, atol=1e-10)
-    np.testing.assert_allclose(dev.pred_param(X), cpu.pred_param(X), rtol=rtol, atol=1e-9)
+            np.testing.assert_allclose(ta.tree_.value, tb.tree_.value, rtol=rtol, atol=atol)
+    np.testing.assert_allclose(dev.pred_param(X), cpu.pred_param(X), rtol=rtol, atol=10 * atol)
     (key,) = dev.evals_result["train"].keys()
     np.testing.assert_allclose(dev.evals_result["train"][key], cpu.evals_result["train"][key],
                                rtol=max(1e-9, rtol * 1e-3), atol=1e-10)
@@ -293,4 +293,7 @@ def test_sampled_metric_distributions(device, dist, kind):
         assert not dev._state().report["on_device"]
         assert dev.scalings == cpu.scalings and dev.pred_param(X).tobytes() == cpu.pred_param(X).tobytes()
     else:
-        assert_same_model(dev, cpu, X, rtol=1e-6)
+        # With one trial only alpha / (alpha + beta) can be told from the data: the
+        # metric has rank one but for the 1e-8 added to its diagonal, and solving
+        # with it leaves 8 digits, on the CPU and on the device.
+        assert_same_model(dev, cpu, X, rtol=1e-6, atol=1e-6 if dist == "BetaBinomial" else 1e-10)

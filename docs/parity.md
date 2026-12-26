@@ -95,20 +95,53 @@ form for their metric in the reference, which averages the outer products of
 mode takes the mean those samples estimate (`src/dist/rows.h`):
 
 - LogitNormal: on the logit scale the target is normal, so the metric is the
-  normal distribution's, `diag(1 / sigma^2, 2)`.
+  normal distribution's, `diag(1 / sigma^2, 2)`. A histogram fit of LogitNormal
+  to `y` is the histogram fit of Normal to `logit(y)` (tested).
 - The others: the sum over the counts, weighted with the distribution the class
   samples from. Single counts are summed near the ends of their range, wider
   blocks (by a two-point Gauss rule) where the summand is smooth, so a few
-  hundred terms serve any parameters, from a Poisson-like negative binomial to
-  one whose tail runs over tens of thousands of counts. Against the sum over
-  every count the result agrees to about 1e-5, and against 20,000 samples of the
-  Python class within their standard error
-  (`tests/parity/test_monte_carlo.py`).
+  hundred terms serve from a Poisson-like negative binomial to one whose tail
+  runs over millions of counts. The weights are exponentials of differences of
+  `lgamma`, taken from Stirling's series for large arguments so that a size of
+  1e60 loses no digits.
+- Checked against the sum over every count (2e-5 of the scale of the entries),
+  against the closed form two of the negative binomial's three entries have
+  (2e-6, for means from 1e-3 to 3e8 and sizes from 1e-3 to 1e60), and against
+  20,000 samples of the Python class (within their standard error):
+  `tests/parity/test_monte_carlo.py`.
+- Where more than 1e9 counts would have to be covered (a mean, or a mean times
+  the overdispersion, beyond about 1e7 to 1e9), the metric is not summed and
+  the step is sampled as in the exact mode; a GPU hands such a step to the CPU.
 
-So a histogram fit of these distributions draws no random numbers, is the same
-on any number of threads and on every device, and usually reaches a slightly
-better loss than a sampled one. It costs 1 to 30 microseconds a row on a CPU
-core, about what 100 samples cost.
+So a histogram fit of these distributions draws no random numbers and is the
+same on any number of threads; a GPU computes the same metric. It costs 1 to 30
+microseconds a row on a CPU core, about what 100 samples cost.
+
+What changes against a sampled fit, measured on `tests/parity/test_monte_carlo.py`'s
+problems (2,000 training rows, learning rate 0.05, held-out mean log-likelihood,
+sampled: mean and deviation over the seeds):
+
+| | 40 iterations: exact metric | sampled | 300 iterations: exact metric | sampled |
+|---|---|---|---|---|
+| LogitNormal | 1.112 | 1.053 ± 0.011 | 0.679 | 0.824 ± 0.014 |
+| BetaBinomial | -0.595 | -0.607 ± 0.024 | -0.613 | -0.657 ± 0.072 |
+| NegativeBinomial | -1.873 | -1.884 ± 0.014 | -2.022 | -2.066 ± 0.235 (one of three fits raised) |
+| BetaBinomialEstN | -2.512 | -2.543 ± 0.020 | both modes put zero probability on held-out counts above the fitted number of trials | |
+
+- Without the sampling noise a step goes further: after 40 iterations the
+  exact metric is ahead in all four. After 300 iterations both LogitNormal fits
+  have overfitted (training data: 1.470 and 1.491), the one with the exact
+  metric more: 0.679 held-out against 0.824. That is the behaviour of a
+  closed-form metric: the Normal fit to `logit(y)` with exact trees, which is
+  the same model, gives 0.680. Early stopping applies as for every other
+  distribution.
+- BetaBinomial with one trial (the Python class) identifies only
+  `alpha / (alpha + beta)`: its metric has rank one. The exact metric adds 1e-8
+  to the diagonal, as every metric here does, which leaves a solve with 8
+  digits; a CPU and a GPU agree to that and not to 1e-10 as elsewhere.
+- NegativeBinomial rows that look like Poisson counts are driven to very large
+  sizes (`log n` beyond 100 within 40 iterations) by the natural gradient, in
+  the reference and in both modes here.
 
 ## The tree options in histogram mode
 

@@ -949,6 +949,19 @@ NGB_HD inline double MetricBlock(double from_end, double smooth) {
   if (h > cap) h = cap;
   return h < 1.0 ? 1.0 : h;
 }
+// lgamma(x + d) - lgamma(x) for x > 0 and x + d > 0. A weight of a count is the
+// exponential of a few of these, which nearly cancel: for large arguments the
+// difference is taken from Stirling's series term by term, so that its error
+// grows with d and not with x.
+template <class M>
+NGB_HD inline double LogGammaDiff(double x, double d) {
+  const double z = x + d;
+  if (x < 1e4 || z < 1e4) return M::gammaln(z) - M::gammaln(x);
+  const double ix = 1 / x, iz = 1 / z;
+  return (x - 0.5) * M::Log1p(d / x) + d * (M::Log(z) - 1) + (iz - ix) / 12 - (iz * iz * iz - ix * ix * ix) / 360;
+}
+// Counts beyond this are not summed: the weights lose their digits.
+NGB_HD inline double MaxMetricCount() { return 1e9; }
 NGB_HD inline double MetricNode(double first, double h, int which) {
   const double middle = first + (h - 1) / 2;
   if (h == 1.0) return middle;
@@ -1008,7 +1021,13 @@ struct BetaBinomialLog {
   }
   // The counts 0 ... c have the weights of BetaBinomial(c, alpha, beta), with the
   // values the class samples with:
-  //   log w(y) = -lgamma(y + 1) - lgamma(c - y + 1) + lgamma(y + alpha) + lgamma(c - y + beta) + const.
+  //   log w(y) = -lgamma(y + 1) - lgamma(c - y + 1) + lgamma(y + alpha) + lgamma(c - y + beta) + const,
+  // taken relative to the count nearest to the mean.
+  NGB_HD double LogWeight(double c, double sa, double sb, double at, double y) const {
+    const double d = y - at;
+    return -LogGammaDiff<M>(at + 1, d) - LogGammaDiff<M>(c - at + 1, -d) + LogGammaDiff<M>(at + sa, d) +
+           LogGammaDiff<M>(c - at + sb, -d);
+  }
   NGB_HD void Metric(const double* p, double* m) const {
     const int k = n_params();
     for (int q = 0; q < k * k; q++) m[q] = 0.0;
@@ -1016,18 +1035,18 @@ struct BetaBinomialLog {
     const double sa = SampledParam<M>(p[0]), sb = SampledParam<M>(p[1]);
     double c = trials_ == 0 ? floor(SampledParam<M>(p[2])) : static_cast<double>(trials_);
     if (c < 1) c = 1;
-    if (!(c < 4e15) || !(sa > 0) || !(sb > 0) || !IsFinite(sa + sb)) return;
+    if (!(c < MaxMetricCount()) || !(sa > 0) || !(sb > 0) || !IsFinite(sa + sb)) return;
     const double psi_a = M::digamma(a), psi_b = M::digamma(b), psi_ab = M::digamma(b + a);
     const double psi_nab = M::digamma(n + b + a), psi_n1 = M::digamma(n + 1);
     // where the weight is: 40 standard deviations around the mean
-    const double mean = c * sa / (sa + sb);
-    const double sigma = sqrt(c * sa * sb * (sa + sb + c) / ((sa + sb) * (sa + sb) * (sa + sb + 1)));
+    const double share = sa / (sa + sb);
+    const double mean = c * share;
+    const double sigma = sqrt(c * share * (sb / (sa + sb)) * ((sa + sb + c) / (sa + sb + 1)));
     double lo = floor(mean - 40 * sigma), hi = ceil(mean + 40 * sigma);
     if (!(lo > 0)) lo = 0;
     if (!(hi < c)) hi = c;
     double at = floor(mean + 0.5);  // the weights are taken relative to this count
     if (at > c) at = c;
-    const double log_at = -M::gammaln(at + 1) - M::gammaln(c - at + 1) + M::gammaln(at + sa) + M::gammaln(c - at + sb);
     double total = 0.0, g[3];
     int blocks = 0;
     for (double first = lo; first <= hi;) {
@@ -1039,8 +1058,7 @@ struct BetaBinomialLog {
       if (first + h - 1 > hi) h = hi - first + 1;
       for (int node = 0; node < (h == 1.0 ? 1 : 2); node++) {
         const double y = MetricNode(first, h, node);
-        const double w = (h == 1.0 ? 1.0 : h / 2) * M::Exp(-M::gammaln(y + 1) - M::gammaln(c - y + 1) + M::gammaln(y + sa) +
-                                                         M::gammaln(c - y + sb) - log_at);
+        const double w = (h == 1.0 ? 1.0 : h / 2) * M::Exp(LogWeight(c, sa, sb, at, y));
         Gradient(a, b, n, psi_a, psi_b, psi_ab, psi_nab, psi_n1, M::digamma(y + a), M::digamma(-y + n + b),
                  M::digamma(-y + n + 1), g);
         for (int r = 0; r < k; r++)
@@ -1081,8 +1099,8 @@ struct NegativeBinomialLog {
   // The counts have the weights of a negative binomial with the size and mean the
   // class samples with:
   //   log w(y) = lgamma(y + size) - lgamma(y + 1) + y log(mean / (size + mean)) + const,
-  // or, for a size so large that the first term has no digits left for y, the
-  // Poisson weights it tends to: -lgamma(y + 1) + y log(mean).
+  // taken relative to the count at the mean. (For a size beyond every count this
+  // is the Poisson distribution, and the differences still come out right.)
   NGB_HD void Metric(const double* p, double* m) const {
     for (int q = 0; q < 4; q++) m[q] = 0.0;
     const double mu = LogParam<M>(p[0]), n = LogParam<M>(p[1]);
@@ -1096,11 +1114,9 @@ struct NegativeBinomialLog {
     double lo = floor(mean - 40 * sigma);
     if (!(lo > 0)) lo = 0;
     const double hi = ceil(mean + 40 * smooth) + 40;
-    if (!(hi < 4e15)) return;
-    const bool poisson = size > 1e9 * (hi + 1);
-    const double slope = poisson ? M::Log(mean) : M::Log(mean / (size + mean));
+    if (!(hi < MaxMetricCount()) || !IsFinite(size + mean)) return;
+    const double slope = M::Log(mean) - M::Log(size + mean);
     const double at = floor(mean);  // the weights are taken relative to this count
-    const double log_at = (poisson ? 0.0 : M::gammaln(at + size)) - M::gammaln(at + 1) + at * slope;
     const double log_ratio = M::Log(n / (n + mu)), psi_n = M::digamma(n);
     double total = 0.0, g[2];
     int blocks = 0;
@@ -1113,8 +1129,9 @@ struct NegativeBinomialLog {
       if (first + h - 1 > hi) h = hi - first + 1;
       for (int node = 0; node < (h == 1.0 ? 1 : 2); node++) {
         const double y = MetricNode(first, h, node);
+        const double d = y - at;
         const double w = (h == 1.0 ? 1.0 : h / 2) *
-                         M::Exp((poisson ? 0.0 : M::gammaln(y + size)) - M::gammaln(y + 1) + y * slope - log_at);
+                         M::Exp(LogGammaDiff<M>(at + size, d) - LogGammaDiff<M>(at + 1, d) + d * slope);
         Gradient(mu, n, log_ratio, psi_n, y, M::digamma(y + n), g);
         m[0] += w * g[0] * g[0];
         m[1] += w * g[0] * g[1];

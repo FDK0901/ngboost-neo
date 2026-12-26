@@ -164,12 +164,15 @@ if(NGB_USE_HIP)
   endif()
   find_program(NGB_HIPCC hipcc HINTS ${ROCM_PATH}/bin REQUIRED)
   set(NGB_HIP_OBJECT ${CMAKE_CURRENT_BINARY_DIR}/gpu_hist_hip.o)
+  # The object is rebuilt when any header of the project changes: the row
+  # formulas of src/dist/rows.h are compiled into it, with all they include.
+  file(GLOB_RECURSE NGB_HIP_HEADERS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/*.h ${CMAKE_SOURCE_DIR}/include/*.h)
   add_custom_command(
     OUTPUT ${NGB_HIP_OBJECT}
     COMMAND ${NGB_HIPCC} -c -O2 -fPIC -std=c++17 -ffp-contract=off -DNGB_USE_HIP
             -I${CMAKE_SOURCE_DIR}/include -I${CMAKE_SOURCE_DIR}/src
             -x hip ${CMAKE_SOURCE_DIR}/src/backend/gpu/gpu_hist.cu -o ${NGB_HIP_OBJECT}
-    DEPENDS src/backend/gpu/gpu_hist.cu src/backend/gpu/gpu_compat.h src/tree/hist/hist_device.h
+    DEPENDS src/backend/gpu/gpu_hist.cu ${NGB_HIP_HEADERS}
     COMMENT "Compiling the ROCm/HIP histogram device with hipcc")
   set_source_files_properties(${NGB_HIP_OBJECT} PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
   target_sources(ngbcore PRIVATE ${NGB_HIP_OBJECT})
