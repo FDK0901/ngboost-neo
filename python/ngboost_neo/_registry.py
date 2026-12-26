@@ -21,6 +21,8 @@ def register(dist):
     if "_ngb_native" not in dist.__dict__ and "_ngb_fast" not in dist.__dict__:
         return dist
     record = {("dist", "__init__"): dist.__init__}
+    if "_ngb_sampled" in dist.__dict__:
+        record[("dist", "sample")] = dist.sample  # its metric is made of samples
     for score_cls in _score_classes(dist):
         for name in _SCORE_METHODS:
             record[(score_cls, name)] = getattr(score_cls, name, None)

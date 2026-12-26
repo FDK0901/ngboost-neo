@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cfenv>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 
@@ -57,6 +58,62 @@ void NaturalGradient(const double* metric, double* grad, intp n, intp k, int n_t
   }
 }
 
+bool MonteCarloMetric(const DistKernel& kernel, const double* params, intp n, LegacyRandom* rng, int n_threads,
+                      bool exact, double* out) {
+  constexpr intp kSamples = 100;
+  const intp k = kernel.n_params(), kk = k * k;
+  std::fill(out, out + n * kk, -0.0);
+  std::atomic<bool> ok{true};
+  // adds the draws y (one per row) of the rows [b, e)
+  auto accumulate = [&](const double* y, intp b, intp e, double* grad) {
+    Targets t;
+    t.y = y;
+    kernel.DScore(params + b * k, t, e - b, grad);
+    for (intp i = b; i < e; i++) {
+      const double* g = grad + (i - b) * k;
+      double* m = out + i * kk;
+      for (intp r = 0; r < k; r++)
+        for (intp c = 0; c < k; c++) m[r * k + c] += g[r] * g[c];
+    }
+  };
+  if (exact) {
+    // as many draws at a time as fit in 32 MB
+    const intp batch = std::max<intp>(1, std::min<intp>(kSamples, (intp{4} << 20) / std::max<intp>(1, n)));
+    std::vector<double> y(static_cast<size_t>(batch * n));
+    for (intp s = 0; s < kSamples; s += batch) {
+      const intp m = std::min(batch, kSamples - s);
+      for (intp q = 0; q < m; q++)
+        if (!kernel.Sample(params, n, rng, y.data() + q * n)) return false;
+      ParallelFor(n, n_threads, 256, [&](intp b, intp e) {
+        std::vector<double> grad(static_cast<size_t>((e - b) * k));
+        for (intp q = 0; q < m; q++) accumulate(y.data() + q * n + b, b, e, grad.data());
+      });
+    }
+  } else {
+    constexpr intp kBlock = 1024;
+    const std::uint32_t seed = rng->bits.NextU32();
+    ParallelFor((n + kBlock - 1) / kBlock, n_threads, 1, [&](intp first, intp last) {
+      std::vector<double> y(kBlock), grad(static_cast<size_t>(kBlock * k));
+      for (intp block = first; block < last; block++) {
+        const intp b = block * kBlock, e = std::min(n, b + kBlock);
+        LegacyRandom own(seed + static_cast<std::uint32_t>(block));
+        for (intp s = 0; s < kSamples; s++) {
+          if (!kernel.Sample(params + b * k, e - b, &own, y.data())) {
+            ok = false;
+            return;
+          }
+          accumulate(y.data(), b, e, grad.data());
+        }
+      }
+    });
+  }
+  if (!ok) return false;
+  for (intp i = 0; i < n * kk; i++) out[i] = std::isfinite(out[i] / 100.0) ? out[i] / 100.0 : 0.0;
+  for (intp i = 0; i < n; i++)
+    for (intp j = 0; j < k; j++) out[i * kk + j * k + j] += 1e-8;
+  return true;
+}
+
 void NativeManifold::SetTargets(int token, const TargetStore& t) {
   if (static_cast<size_t>(token) >= targets_.size()) targets_.resize(static_cast<size_t>(token) + 1);
   targets_[static_cast<size_t>(token)] = t;
@@ -109,7 +166,7 @@ void NativeManifold::Rows(intp n, int threads, F&& f) {
   ParallelFor(n, threads, kRowChunk, [&](intp b, intp e) {
     std::feclearexcept(kErrors);
     f(b, e);
-    if (std::fetestexcept(kErrors) != 0) fp_error_ = true;
+    if (std::fetestexcept(kErrors) != 0 && !kernel_->monte_carlo()) fp_error_ = true;
   });
 }
 
@@ -167,6 +224,20 @@ void NativeManifold::Grad(const DataRef& data, const RowSet& rows, const double*
   });
   if (!natural) return;
   std::vector<double> metric(static_cast<size_t>(n * k * k));
+  if (kernel_->monte_carlo()) {
+    if (!random_.load) throw std::logic_error("no random stream for the sampled metric");
+    LegacyRandom rng;
+    random_.load(&rng);
+    // a single row is refused: the reference's sample() squeezes it to a scalar
+    if ((exact_ && n < 2) || !MonteCarloMetric(*kernel_, params, n, &rng, n_threads_, exact_, metric.data())) {
+      if (!random_.fallback) throw std::invalid_argument("the distribution cannot be sampled at these parameters");
+      random_.fallback(data, rows, params, natural, out);
+      return;
+    }
+    random_.store(rng);
+    NaturalGradient(metric.data(), out, n, k, n_threads_, exact_);
+    return;
+  }
   Rows(n, threads, [&](intp b, intp e) {
     kernel_->Metric(params + b * k, e - b, metric.data() + b * k * k);
   });

@@ -12,4 +12,6 @@ std::unique_ptr<DistKernel> MakeRowKernel(const KernelSpec& spec);
 std::unique_ptr<DistKernel> MakeCategoricalKernel(const KernelSpec& spec);
 // The multivariate normal with NumPy's own BLAS calls (dist "MVNExact").
 std::unique_ptr<DistKernel> MakeMvnExactKernel(const KernelSpec& spec);
+// Distributions with a sampled metric (dist/monte_carlo.cc).
+std::unique_ptr<DistKernel> MakeMonteCarloKernel(const KernelSpec& spec);
 }  // namespace ngb

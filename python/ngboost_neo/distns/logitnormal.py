@@ -82,3 +82,10 @@ LogitNormal = make_distribution(
     mean_fn=_mean_logitnormal,
     name="LogitNormal",
 )
+
+# Use the native kernels while they reproduce the generated code and its samples exactly.
+from ngboost_neo.distns import _generated  # noqa: E402  pylint: disable=wrong-import-position
+
+if _generated.sampled_kernel_matches(LogitNormal, "LogitNormal", 0, "unit"):
+    LogitNormal._ngb_native = ("LogitNormal", 0, None)  # pylint: disable=protected-access
+    LogitNormal._ngb_sampled = True  # pylint: disable=protected-access

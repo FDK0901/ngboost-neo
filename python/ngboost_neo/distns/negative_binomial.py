@@ -68,3 +68,10 @@ NegativeBinomial = make_distribution(
     fit_fn=_negative_binomial_fit,
     name="NegativeBinomial",
 )
+
+# Use the native kernels while they reproduce the generated code and its samples exactly.
+from ngboost_neo.distns import _generated  # noqa: E402  pylint: disable=wrong-import-position
+
+if _generated.sampled_kernel_matches(NegativeBinomial, "NegativeBinomial", 0, "count"):
+    NegativeBinomial._ngb_native = ("NegativeBinomial", 0, None)  # pylint: disable=protected-access
+    NegativeBinomial._ngb_sampled = True  # pylint: disable=protected-access

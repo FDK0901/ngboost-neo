@@ -3,6 +3,7 @@
 
 #include <memory>
 #include <atomic>
+#include <functional>
 #include <vector>
 
 #include "boost/interfaces.h"
@@ -33,6 +34,25 @@ void SolveRows(const double* metric, double* grad, intp n, intp k, int n_threads
 void NaturalGradient(const double* metric, double* grad, intp n, intp k, int n_threads,
                      bool exact = true);
 
+// LogScore.metric(100) of a kernel with a sampled metric, with the clean-up of
+// sympy_utils.metric_method: the mean over 100 draws of the outer products of the
+// gradients, for all n rows. With exact == true the draws come from `rng` in the
+// reference's order. Otherwise blocks of rows get their own streams, seeded from
+// `rng`, and the work is shared by the threads (the result does not depend on
+// their number). False when the parameters cannot be sampled.
+bool MonteCarloMetric(const DistKernel& kernel, const double* params, intp n, LegacyRandom* rng, int n_threads,
+                      bool exact, double* out);
+
+// Where a sampled metric takes its random numbers from. `load` fetches the
+// generator before a gradient is computed and `store` puts it back afterwards;
+// `fallback` computes the gradient instead when the kernel cannot (the stream is
+// not stored then).
+struct RandomSource {
+  std::function<void(LegacyRandom*)> load;
+  std::function<void(const LegacyRandom&)> store;
+  std::function<void(const DataRef&, const RowSet&, const double* params, bool natural, double* out)> fallback;
+};
+
 class NativeManifold final : public Manifold {
  public:
   // exact: reproduce NumPy's linear algebra bit for bit (see SolveRows).
@@ -50,6 +70,8 @@ class NativeManifold final : public Manifold {
             double* out) override;
 
   bool TakeFpError() override { return fp_error_.exchange(false); }
+
+  void SetRandomSource(RandomSource source) { random_ = std::move(source); }
 
   const DistKernel& kernel() const { return *kernel_; }
 
@@ -74,6 +96,7 @@ class NativeManifold final : public Manifold {
   void Rows(intp n, int threads, F&& f);
 
   std::unique_ptr<DistKernel> kernel_;
+  RandomSource random_;
   std::atomic<bool> fp_error_{false};
   int n_threads_;
   bool exact_;

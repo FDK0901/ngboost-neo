@@ -13,6 +13,7 @@
 #include <string>
 
 #include "ngb/config.h"
+#include "rng/legacy.h"
 
 namespace ngb {
 
@@ -37,6 +38,14 @@ class DistKernel {
   // there is none, or when a row's metric is singular: the caller then solves
   // DScore against Metric. Equal to that to rounding, so not for the exact mode.
   virtual bool Natural(const double* /*params*/, const Targets& /*t*/, intp /*n*/, double* /*out*/) const {
+    return false;
+  }
+  // True when the metric is the average over sampled gradients: Metric() cannot
+  // be called then, and Sample() supplies the draws.
+  virtual bool monte_carlo() const { return false; }
+  // One draw per row, in the order of the reference's sample(). False when NumPy
+  // would refuse the parameters (the stream is then in an undefined position).
+  virtual bool Sample(const double* /*params*/, intp /*n*/, LegacyRandom* /*rng*/, double* /*out*/) const {
     return false;
   }
   // Whether the kernel calls the bound BLAS (see lapack::ParallelCallsScale).

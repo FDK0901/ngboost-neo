@@ -100,8 +100,12 @@ def kernel_spec(est, exact=True):
     censored = "censored_scores" in dist.__dict__
     if not _core.has_kernel(name, score, censored, int(size), param):
         return None
+    sampled = "_ngb_sampled" in dist.__dict__
+    if sampled and np.random.get_state(legacy=False)["bit_generator"] != "MT19937":
+        return None  # np.random.set_bit_generator() was used
     return {
         "kind": "native",
+        "sampled": sampled,
         "dist": name,
         "score": score,
         "censored": censored,
@@ -137,7 +141,7 @@ def native_targets(est, spec, Y):
         if Y.size and (Y.min() < 0 or Y.max() >= n_classes):
             return None
         return {"label": np.ascontiguousarray(Y, dtype=np.int64)}
-    if not _exact_real(Y):
+    if not _exact_real(Y) or (spec["sampled"] and Y.dtype.kind in "ub"):
         return None
     if est.multi_output:
         if Y.ndim != 2:

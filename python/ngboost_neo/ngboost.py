@@ -971,6 +971,13 @@ class NGBoost:
             # only the exact mode has to reproduce NumPy's linear algebra
             manifold_spec["exact"] = method == "exact"
             manifold_spec["train"] = targets
+            if spec["sampled"]:
+                # the metric is sampled from NumPy's global random state; where the
+                # kernel cannot (NumPy refuses the parameters), the class does it
+                manifold_spec["random_state"] = np.random.mtrand._rand
+                manifold_spec["fallback"] = _native.ManifoldBridge(
+                    self.Manifold, {_native.TRAIN: Y, _native.VAL: Y_val}
+                )
             if has_val:
                 manifold_spec["val"] = val_targets
         else:

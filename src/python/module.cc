@@ -239,6 +239,20 @@ T GetOr(const nb::dict& d, const char* key, T fallback) {
   return nb::cast<T>(o);
 }
 
+// RandomState.get_state(): ("MT19937", key, pos, has_gauss, cached_gaussian).
+void LoadRandom(const nb::tuple& state, ngb::LegacyRandom* r) {
+  if (nb::cast<std::string>(state[0]) != "MT19937") throw nb::value_error("the random state is not an MT19937");
+  U32Vector key = nb::cast<U32Vector>(state[1]);
+  if (key.shape(0) != ngb::MT19937::kN) throw nb::value_error("rng key must have 624 entries");
+  r->bits.SetState(key.data(), nb::cast<int>(state[2]));
+  r->has_gauss = nb::cast<int>(state[3]) != 0;
+  r->gauss = nb::cast<double>(state[4]);
+}
+nb::tuple StoreRandom(const ngb::LegacyRandom& r) {
+  return nb::make_tuple("MT19937", CopyToNumpy<std::uint32_t>(r.bits.key(), {static_cast<size_t>(ngb::MT19937::kN)}),
+                        r.bits.pos(), r.has_gauss ? 1 : 0, r.gauss);
+}
+
 ngb::ExactTreeSpec TreeSpecFromDict(const nb::dict& d) {
   ngb::ExactTreeSpec s;
   nb::object md = d["max_depth"];
@@ -602,6 +616,25 @@ NB_MODULE(_core, m) {
           if (!kernel) throw nb::value_error("no native kernel for this distribution and score");
           auto nm = std::make_unique<ngb::NativeManifold>(std::move(kernel), c.n_threads,
                                                          GetOr<bool>(manifold_spec, "exact", true));
+          if (nm->kernel().monte_carlo()) {
+            // NumPy's global random state, fetched and put back around each use
+            nb::object state = manifold_spec["random_state"];
+            ngb::RandomSource source;
+            source.load = [state](ngb::LegacyRandom* r) {
+              nb::gil_scoped_acquire gil;
+              LoadRandom(nb::cast<nb::tuple>(state.attr("get_state")()), r);
+            };
+            source.store = [state](const ngb::LegacyRandom& r) {
+              nb::gil_scoped_acquire gil;
+              state.attr("set_state")(StoreRandom(r));
+            };
+            if (manifold_spec.contains("fallback")) {
+              auto python = std::make_shared<PyManifold>(manifold_spec["fallback"], nm->n_params());
+              source.fallback = [python](const ngb::DataRef& d, const ngb::RowSet& rows, const double* params,
+                                         bool natural, double* out) { python->Grad(d, rows, params, natural, out); };
+            }
+            nm->SetRandomSource(std::move(source));
+          }
           train_targets = TargetsFromDict(nb::cast<nb::dict>(manifold_spec["train"]));
           nm->SetTargets(train.token, train_targets.Store());
           if (val != nullptr) {
@@ -851,6 +884,38 @@ NB_MODULE(_core, m) {
       },
       "model"_a, "config"_a, "manifold"_a, "learners"_a, "train"_a, "sample_weight"_a.none(),
       "val"_a.none(), "val_weight"_a.none(), "rng_key"_a, "rng_pos"_a, "bridge"_a.none(), "hooks"_a);
+
+  // LogScore.metric() of a kernel with a sampled metric, and the state it leaves.
+  m.def("mc_metric", [](const std::string& dist, intp size, F64Matrix params, nb::tuple state, int n_threads,
+                        bool exact) -> nb::object {
+    auto kernel = ngb::MakeKernel(ngb::KernelSpec{dist, "LogScore", false, size, 0.0});
+    if (!kernel || !kernel->monte_carlo()) throw nb::value_error("not a kernel with a sampled metric");
+    ngb::LegacyRandom rng;
+    LoadRandom(state, &rng);
+    const size_t n = params.shape(0), k = static_cast<size_t>(kernel->n_params());
+    if (params.shape(1) != k) throw nb::value_error("params has the wrong width");
+    std::vector<double> out(n * k * k);
+    ngb::PoolScope pool(n_threads);
+    if (!ngb::MonteCarloMetric(*kernel, params.data(), static_cast<intp>(n), &rng, n_threads, exact, out.data()))
+      return nb::none();
+    return nb::make_tuple(CopyToNumpy<double>(out.data(), {n, k, k}), StoreRandom(rng));
+  }, "dist"_a, "size"_a, "params"_a, "state"_a, "n_threads"_a = 1, "exact"_a = true);
+  // Draws from NumPy's legacy distributions (tests).
+  m.def("legacy_draw", [](const std::string& fn, double a, double b, intp size, nb::tuple state) {
+    ngb::LegacyRandom r;
+    LoadRandom(state, &r);
+    std::vector<double> out(static_cast<size_t>(size));
+    for (double& v : out) {
+      if (fn == "normal") v = r.Normal(a, b);
+      else if (fn == "beta") v = r.Beta(a, b);
+      else if (fn == "standard_gamma") v = r.StandardGamma(a);
+      else if (fn == "binomial") v = static_cast<double>(r.Binomial(static_cast<std::int64_t>(a), b));
+      else if (fn == "poisson") v = static_cast<double>(r.Poisson(a));
+      else if (fn == "negative_binomial") v = static_cast<double>(r.NegativeBinomial(a, b));
+      else throw nb::value_error("unknown distribution");
+    }
+    return nb::make_tuple(CopyToNumpy<double>(out.data(), {out.size()}), StoreRandom(r));
+  });
 
   // ---- test hooks: kernels -------------------------------------------------------
   m.def(

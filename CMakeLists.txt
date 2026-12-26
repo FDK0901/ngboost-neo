@@ -32,6 +32,7 @@ set(NGB_CORE_SOURCES
   src/dist/categorical.cc
   src/dist/row_kernels.cc
   src/dist/mvn_exact.cc
+  src/dist/monte_carlo.cc
   src/boost/native_manifold.cc
   src/boost/tree_learner.cc
   src/boost/booster.cc
@@ -62,8 +63,9 @@ endif()
 # the SciPy wheels compile it: with multiply-adds contracted on arm64 (checked
 # against the macOS and the Linux aarch64 wheels), and without on x86-64, whose
 # wheels target the baseline instruction set, which has no FMA.
-add_library(ngbspecial OBJECT src/numerics/special.cc)
-target_include_directories(ngbspecial PRIVATE src third_party/xsf/include)
+# NumPy's legacy random variates follow the same rule (NumPy's wheels).
+add_library(ngbspecial OBJECT src/numerics/special.cc src/rng/legacy.cc)
+target_include_directories(ngbspecial PRIVATE include src third_party/xsf/include)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64|ARM64")
   target_compile_options(ngbspecial PRIVATE -ffp-contract=on -fno-fast-math)
 else()

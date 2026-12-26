@@ -135,3 +135,13 @@ BetaBinomialEstN = make_distribution(
     mean_fn=_betabinom_estn_mean,
     name="BetaBinomialEstN",
 )
+
+# Use the native kernels while they reproduce the generated code and its samples exactly.
+from ngboost_neo.distns import _generated  # noqa: E402  pylint: disable=wrong-import-position
+
+if _generated.sampled_kernel_matches(BetaBinomial, "BetaBinomial", 1, "count"):
+    BetaBinomial._ngb_native = ("BetaBinomial", 1, None)  # pylint: disable=protected-access
+    BetaBinomial._ngb_sampled = True  # pylint: disable=protected-access
+if _generated.sampled_kernel_matches(BetaBinomialEstN, "BetaBinomialEstN", 0, "count"):
+    BetaBinomialEstN._ngb_native = ("BetaBinomialEstN", 0, None)  # pylint: disable=protected-access
+    BetaBinomialEstN._ngb_sampled = True  # pylint: disable=protected-access
