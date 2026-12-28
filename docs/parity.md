@@ -241,6 +241,11 @@ metrics for the four sampled distributions and its NegativeBinomial forms
   - Upstream: ngboost v0.7.1 (2026-12-23), the release this port follows, has
     this `line_search`, and its release notes up to 0.7.1 do not mention the
     stall. It will be fixed here when upstream fixes it, and not before.
+  - What was measured since: how often it happens in the reference, why a
+    search fails, what the paper says, three remedies, and what a rule that
+    stops such fits does to rankings and segments. See
+    [line-search-stall.md](line-search-stall.md). No change is proposed to the
+    reference; that is to be decided after a real use case.
   - Until then: a validation set with `early_stopping_rounds`, or fewer
     iterations.
 

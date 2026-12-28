@@ -191,6 +191,9 @@ skipped (they need `--slow`), 8 expected failures.
   reference's, kept line for line for parity, in both tree methods; upstream
   ngboost has the same one up to v0.7.1 (2026-12-23). It was found here and not
   fixed, and it will not be fixed until upstream fixes it. Until then use early
-  stopping or fewer iterations. See [docs/parity.md](docs/parity.md), "Known gaps".
+  stopping or fewer iterations. See [docs/parity.md](docs/parity.md), "Known gaps",
+  and [docs/line-search-stall.md](docs/line-search-stall.md) for what was measured:
+  it is not special to one distribution, and stopping such fits changes the
+  rankings of long fits.
 
 Licence: Apache-2.0. See [NOTICE](NOTICE) for the works this builds on.
