@@ -36,6 +36,7 @@ from sklearn.utils import check_array, check_random_state
 
 from ngboost_neo import _core
 from ngboost_neo.api import NGBClassifier, NGBRegressor, NGBSurvival
+from ngboost_neo.distns.utils import fit_marginal
 from ngboost_neo.helpers import Y_from_censored
 
 __all__ = ["DaskNGBRegressor", "DaskNGBClassifier", "DaskNGBSurvival", "train"]
@@ -226,11 +227,17 @@ def train(estimator, X, y, *, sample_weight=None, X_val=None, y_val=None, event=
                 f"NGBClassifier Dist expects {estimator.Dist.n_classes} classes, got {len(classes)}."
             )
         y_all = encoder.transform(y_all)
+    # The weights of all rows take part in the starting fit, as in one process.
+    w_all = None
+    if w is not None:
+        w_all = np.require(np.array(w.compute(), order="C", copy=True, dtype=np.float64), requirements=["A", "O", "C"])
+        if not np.any(w_all > 0):
+            raise ValueError("sample_weight must have at least one positive entry")
     if is_survival:
         e_all = np.require(np.array(e.compute(), order="C", copy=True), requirements=["A", "O", "C"])
-        init_params = np.asarray(estimator.Manifold.fit(Y_from_censored(y_all, e_all)))
+        init_params = np.asarray(fit_marginal(estimator.Manifold, Y_from_censored(y_all, e_all), w_all))
     else:
-        init_params = np.asarray(estimator.Manifold.fit(y_all))
+        init_params = np.asarray(fit_marginal(estimator.Manifold, y_all, w_all))
 
     params = estimator.get_params(deep=False)
     seed = int(check_random_state(params["random_state"]).randint(np.iinfo(np.int32).max))

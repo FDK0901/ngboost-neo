@@ -29,8 +29,8 @@ machine does not have falls back to the CPU with a warning.
 
 ## What "bit for bit" covers
 
-Verified by `tests/parity` (over 1100 tests) against the reference's release 0.7.1 (tag
-`v0.7.1`, commit `e332ba6`)
+Verified by `tests/parity` (over 1500 tests) against the reference at commit `ad1293c` of its
+master branch: release 0.7.1 and the six commits after it, which are not released yet
 with NumPy 2.5.5, SciPy 1.18.1 and scikit-learn 1.10.0, on macOS arm64, on
 Linux x86-64 (two AVX2 machines, and AVX-512 on a Sapphire Rapids cloud machine)
 and on Linux aarch64 (a container on the Apple machine; a Neoverse N1 cloud
@@ -159,10 +159,11 @@ PYTHONPATH=python tools/refenv/.venv/bin/python -m pytest tests/hist --device ml
 (cd tests/python && PYTHONPATH=../../python ../../tools/refenv/.venv/bin/python -m pytest . -o addopts="")
 ```
 
-`tests/python` is the test suite of the reference's release 0.7.1 with the import
-name changed (`tools/port_reference_tests.py` derives it from a clone of the
-reference). It gives what the reference gives for its own tests: 374 passed, 62
-skipped (they need `--slow`), 8 expected failures.
+`tests/python` is the reference's test suite at that commit with the import name
+changed (`tools/port_reference_tests.py` derives it from a clone of the
+reference). It gives what the reference gives for its own tests: 416 passed, 62
+skipped (they need `--slow`), 8 expected failures. `tools/run_suites.sh` runs all
+of the above in parts at the same time.
 
 ## Limits to know about
 
@@ -179,8 +180,9 @@ skipped (they need `--slow`), 8 expected failures.
   and `categorical_features` belong to the exact mode; with `"hist"` such trees
   are fitted by scikit-learn, on the CPU.
 - Distributed fits run natively only: built-in distributions with a native
-  score, tree base learners, no Python callbacks. The targets are brought to
-  the client once to fit the starting parameters.
+  score, tree base learners, no Python callbacks. The targets (and the sample
+  weights, if there are any) are brought to the client once to fit the starting
+  parameters.
 - `device="mlx"` supports up to 2**32 feature values (rows × columns).
 - Known, and left as it is on purpose: the line search can stall. Seen with
   NegativeBinomial: rows whose size parameter is barely identified get natural

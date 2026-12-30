@@ -31,6 +31,7 @@ dependencies = [
 package = false
 
 [tool.uv.sources]
-# The reference at release 0.7.1 (tag v0.7.1, commit e332ba6), as an archive of
-# that commit so that machines without git can sync.
-ngboost = { url = "https://github.com/stanfordmlgroup/ngboost/archive/e332ba64f7c439b3ea80db3c8e0a11ecfb706900.tar.gz" }
+# The reference at commit ad1293c of its master branch: release 0.7.1 and the six
+# commits after it that are not released yet (its version still says 0.7.1). As an
+# archive of that commit so that machines without git can sync.
+ngboost = { url = "https://github.com/stanfordmlgroup/ngboost/archive/ad1293c0de5ae36b1855b0407ca1ccc95d7c8c79.tar.gz" }

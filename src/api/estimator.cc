@@ -607,39 +607,51 @@ void ShareOptions(Communicator* comm, Options* options) {
   *options = shared;
 }
 
-// The targets of all workers, in rank order, as rank 0 sees them (others: empty).
-std::unique_ptr<Dataset> GatherTargets(Communicator* comm, const Dataset& mine) {
+// The targets of all workers, in rank order, as rank 0 sees them (others: empty),
+// with the weights of the rows if the fit has weights (`weight`: this worker's).
+std::unique_ptr<Dataset> GatherTargets(Communicator* comm, const Dataset& mine, const double* weight) {
   std::string packed;
-  const std::int64_t head[2] = {mine.n, mine.event.empty() ? 0 : 1};
+  const std::int64_t head[3] = {mine.n, mine.event.empty() ? 0 : 1, weight == nullptr ? 0 : 1};
   packed.append(reinterpret_cast<const char*>(head), sizeof head);
   packed.append(reinterpret_cast<const char*>(mine.y.data()), mine.y.size() * sizeof(double));
+  if (weight != nullptr)
+    packed.append(reinterpret_cast<const char*>(weight), static_cast<size_t>(mine.n) * sizeof(double));
   packed.append(reinterpret_cast<const char*>(mine.event.data()), mine.event.size());
   const std::vector<std::vector<std::uint8_t>> parts = comm->Gather(packed.data(), packed.size());
   if (comm->rank() != 0) return nullptr;
   auto all = std::make_unique<Dataset>();
   all->y_dim = mine.y_dim;
-  bool any_event = false;
+  bool any_event = false, any_weight = false;
   for (const auto& part : parts) {
-    std::int64_t h[2];
+    std::int64_t h[3];
+    if (part.size() < sizeof h) throw Error(NGB_RUNTIME, "collective: malformed targets");
     std::memcpy(h, part.data(), sizeof h);
     any_event = any_event || h[1] != 0;
+    any_weight = any_weight || h[2] != 0;
   }
   for (const auto& part : parts) {
-    std::int64_t h[2];
+    std::int64_t h[3];
     std::memcpy(h, part.data(), sizeof h);
-    const size_t values = static_cast<size_t>(h[0] * mine.y_dim);
-    if (part.size() != sizeof h + values * sizeof(double) + (h[1] != 0 ? static_cast<size_t>(h[0]) : 0))
+    const size_t rows = static_cast<size_t>(h[0]), values = rows * static_cast<size_t>(mine.y_dim);
+    const size_t weights = h[2] != 0 ? rows : 0;
+    if (part.size() != sizeof h + (values + weights) * sizeof(double) + (h[1] != 0 ? rows : 0))
       throw Error(NGB_RUNTIME, "collective: malformed targets");
     const size_t before = all->y.size();
     all->y.resize(before + values);
     std::memcpy(all->y.data() + before, part.data() + sizeof h, values * sizeof(double));
     all->n += h[0];
+    if (any_weight) {
+      const size_t had = all->weight.size();
+      all->weight.resize(had + rows, 1.0);  // a worker without weights: every row counts once
+      if (weights != 0)
+        std::memcpy(all->weight.data() + had, part.data() + sizeof h + values * sizeof(double), rows * sizeof(double));
+    }
     if (!any_event) continue;
-    const std::uint8_t* events = part.data() + sizeof h + values * sizeof(double);
+    const std::uint8_t* events = part.data() + sizeof h + (values + weights) * sizeof(double);
     if (h[1] != 0) {
       all->event.insert(all->event.end(), events, events + h[0]);
     } else {
-      all->event.insert(all->event.end(), static_cast<size_t>(h[0]), 1);  // observed
+      all->event.insert(all->event.end(), rows, 1);  // observed
     }
   }
   return all;
@@ -746,6 +758,15 @@ void FitWith(Estimator* self, Communicator* comm, const Dataset& train_in, const
     weight = train->weight.empty() ? nullptr : train->weight.data();
   }
   const double* val_weight = val != nullptr && !val->weight.empty() ? val->weight.data() : nullptr;
+  // (one worker of a group may hold only rows of zero weight: the group is checked
+  // where the starting point is fitted)
+  auto none_positive = [](const double* w, intp n) {
+    return w != nullptr && std::none_of(w, w + n, [](double v) { return v > 0; });
+  };
+  if (!distributed && none_positive(weight, train->n))
+    Invalid("the weights of the training data must have at least one positive value");
+  if (!distributed && val != nullptr && none_positive(val_weight, val->n))
+    Invalid("the weights of the validation data must have at least one positive value");
   if (any_weight && weight == nullptr) {
     ones.assign(static_cast<size_t>(train->n), 1.0);
     weight = ones.data();
@@ -811,19 +832,25 @@ void FitWith(Estimator* self, Communicator* comm, const Dataset& train_in, const
 
   // ---- starting point ----
   std::vector<double> start = ParseList("init_params", r.Text("init_params"));
+  // A fitted model keeps its starting point when it is continued (the reference's
+  // partial_fit since its commit 6611bff).
+  if (!e.model.init_params.empty()) start = e.model.init_params;
   if (start.empty()) {
-    // Fitted to all targets. In a group they are gathered on rank 0, in rank
-    // order, which then does what a single process does with the same rows.
+    // Fitted to all targets, with the weights of the rows if there are any. In a
+    // group they are gathered on rank 0, in rank order, which then does what a
+    // single process does with the same rows.
     std::unique_ptr<Dataset> all;
     KernelTargets all_targets;
     const KernelTargets* fit_targets = &train_targets;
     intp fit_rows = train->n;
+    const double* fit_weight = weight;
     if (distributed) {
-      all = GatherTargets(comm, *train);
+      all = GatherTargets(comm, *train, weight);
       if (all) {
         all_targets = TargetsFor(e, *all);
         fit_targets = &all_targets;
         fit_rows = all->n;
+        fit_weight = all->weight.empty() ? nullptr : all->weight.data();
       }
     }
     std::vector<double> message(static_cast<size_t>(k) + 1, 0.0);  // (succeeded, the parameters)
@@ -831,12 +858,29 @@ void FitWith(Estimator* self, Communicator* comm, const Dataset& train_in, const
     if (rank == 0) {
       try {
         const Targets t = ViewOf(fit_targets->store);
+        if (fit_weight != nullptr && std::none_of(fit_weight, fit_weight + fit_rows, [](double v) { return v > 0; }))
+          Invalid("the weights of the training data must have at least one positive value");
         if (e.custom_dist) {
-          const ngb_targets targets{t.y, t.y_dim, t.event};
-          CheckCallback(e.custom.fit(e.custom.user, &targets, fit_rows, message.data() + 1), "fit");
+          // a `fit` without weights: it gets the rows of positive weight
+          std::vector<double> kept_y;
+          std::vector<std::uint8_t> kept_event;
+          intp kept = fit_rows;
+          if (fit_weight != nullptr) {
+            kept = 0;
+            for (intp i = 0; i < fit_rows; i++) {
+              if (!(fit_weight[i] > 0)) continue;
+              kept_y.insert(kept_y.end(), t.y + i * t.y_dim, t.y + (i + 1) * t.y_dim);
+              if (t.event != nullptr) kept_event.push_back(t.event[i]);
+              kept++;
+            }
+          }
+          const ngb_targets targets{fit_weight != nullptr ? kept_y.data() : t.y, t.y_dim,
+                                    fit_weight != nullptr && t.event != nullptr ? kept_event.data() : t.event};
+          CheckCallback(e.custom.fit(e.custom.user, &targets, kept, message.data() + 1), "fit");
         } else {
           PoolScope pool(threads);
-          const std::vector<double> fitted = FitMarginal(spec, t, fit_rows, threads, e.dist.init_df).params;
+          const std::vector<double> fitted =
+              FitMarginal(spec, t, fit_rows, fit_weight, threads, e.dist.init_df).params;
           if (static_cast<intp>(fitted.size()) != k) throw std::logic_error("the starting fit has the wrong size");
           std::copy(fitted.begin(), fitted.end(), message.begin() + 1);
         }

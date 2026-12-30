@@ -13,13 +13,14 @@ learners and monitors are called back from that same loop.
 # pylint: disable=redundant-keyword-arg,protected-access,unnecessary-lambda-assignment
 import warnings
 import weakref
+from inspect import signature
 
 import numpy as np
 from joblib import Parallel, delayed
 from scipy.sparse import issparse
 from sklearn.base import clone
 from sklearn.model_selection import train_test_split
-from sklearn.tree import DecisionTreeRegressor
+from sklearn.tree import DecisionTreeRegressor, ExtraTreeRegressor
 from sklearn.utils import check_array, check_random_state, check_X_y
 
 from ngboost_neo import _core, _native
@@ -27,6 +28,11 @@ from ngboost_neo.distns import MultivariateNormal, Normal, k_categorical
 from ngboost_neo.learners import default_tree_learner
 from ngboost_neo.manifold import manifold
 from ngboost_neo.scores import LogScore
+
+# The trees whose input the reference checks once per prediction (by exact type),
+# and their predict as scikit-learn defines it.
+_PLAIN_TREES = (DecisionTreeRegressor, ExtraTreeRegressor)
+_TREE_PREDICT = DecisionTreeRegressor.predict
 
 class _NativeState:
     """Native-side companion of an estimator.
@@ -164,10 +170,12 @@ def _materialize(lazy, model, fit_bases, objs, owner_ref):
         state.fp = owner._fingerprint()
 
 
-def _validate_sample_weight(sample_weight, X, input_name="sample_weight"):
+def _validate_sample_weight(sample_weight, X, input_name="sample_weight", some_positive=True):
     """Return sample_weight as a 1-D float array with one entry per row of X.
 
     Weights are matched to rows by position, so a pandas index is ignored.
+    (some_positive=False: one worker of a distributed fit, which may hold only
+    rows of zero weight; whoever started the fit checked all the weights.)
     """
     if sample_weight is None:
         return None
@@ -183,6 +191,8 @@ def _validate_sample_weight(sample_weight, X, input_name="sample_weight"):
             f"{input_name} must have one entry per row: got {sample_weight.shape[0]} "
             f"entries for {X.shape[0]} rows"
         )
+    if some_positive and not np.any(sample_weight > 0):
+        raise ValueError(f"{input_name} must have at least one positive entry")
     return sample_weight
 
 
@@ -461,7 +471,13 @@ class NGBoost:
         return bool(getattr(self, "base_models", None))
 
     def fit_init_params_to_marginal(self, Y, sample_weight=None, iters=1000):
-        # would be best to put sample weights here too
+        # The reference's fit_marginal: a fit that takes sample_weight gets the
+        # weights; any other gets the rows of positive weight.
+        if sample_weight is not None:
+            if "sample_weight" in signature(self.Manifold.fit).parameters:
+                self.init_params = self.Manifold.fit(Y, sample_weight=sample_weight)
+                return
+            Y = Y[sample_weight > 0]
         params = _native.marginal_fit(self, Y, _native.n_threads(self.n_jobs))
         self.init_params = self.Manifold.fit(Y) if params is None else params
 
@@ -495,22 +511,37 @@ class NGBoost:
             return np.ones((X.shape[0], self.Manifold.n_params)) * self.init_params
         threads = _native.n_threads(self.n_jobs)
         limit = max_iter if staged else self._iteration_limit(max_iter)
+        model, bridge = self._sync_native()
+        # The reference checks X once (float32, finite) when every base learner is a
+        # scikit-learn regression tree, and its trees then skip their own checks.
+        # With NaN, or anything else, each learner checks its own input as before.
+        skip_checks = False
+        if (
+            not staged
+            and not issparse(X)
+            and all(type(est) in _PLAIN_TREES for est in bridge.objs)
+        ):
+            X_checked = check_array(X, dtype=np.float32, ensure_all_finite="allow-nan")
+            if not np.isnan(X_checked).any():
+                X, skip_checks = X_checked, True
         if not staged and limit == 0:
             # no base learner sees X
             return np.ones((X.shape[0], self.Manifold.n_params)) * self.init_params
-        model, bridge = self._sync_native()
         ds = self._predict_dataset(X, model, threads)
         p = X.shape[1]
         needs_python = (
             ds is None
             or not ds.has_features
             or any(len(c) and (np.max(c) >= p or np.min(c) < 0) for c in self.col_idxs)
+            # someone replaced the trees' predict: it has to be the one that is called
+            or DecisionTreeRegressor.predict is not _TREE_PREDICT
         )
         if needs_python:
             # scikit-learn validates and predicts: same values, same errors
             model, bridge = self._sync_native(force_python=True)
             ds = _native.make_dataset(_native.PREDICT, X, False, threads)
         bridge.data[_native.PREDICT] = X
+        bridge.unchecked = np.arange(p) if skip_checks else None
         return _core.pred_param(
             model, float(self.learning_rate), ds, int(limit or 0), threads, bridge, staged
         )
@@ -693,6 +724,7 @@ class NGBoost:
         self.base_models = []
         self.scalings = []
         self.col_idxs = []
+        self.init_params = None
         # Start a fresh random stream on every fit so that refitting with an
         # integer random_state gives the same model
         self._rng = check_random_state(self.random_state)
@@ -853,13 +885,17 @@ class NGBoost:
             multi_output=self.multi_output,
             y_numeric=True,
         )
-        sample_weight = _validate_sample_weight(sample_weight, X)
+        sample_weight = _validate_sample_weight(
+            sample_weight, X, some_positive=self.__dict__.get("_collective") is None
+        )
 
         self.n_features = X.shape[1]
 
         collective = self.__dict__.get("_collective")
-        if collective is None:
-            self.fit_init_params_to_marginal(Y)
+        if self.init_params is not None:
+            pass  # a fitted model keeps its starting parameters
+        elif collective is None:
+            self.fit_init_params_to_marginal(Y, sample_weight=sample_weight)
         else:
             # one worker of a distributed fit: the marginal fit was done once,
             # over all the data, by whoever started the fit
@@ -933,8 +969,10 @@ class NGBoost:
             Yb = Y if rows is None else Y[rows]
             if kind == "grad":
                 D.grad(Yb, natural=self.natural_gradient)
+            elif sample_weight is None:
+                D.total_score(Yb, sample_weight=None)
             else:
-                D.total_score(Yb, sample_weight=None if sample_weight is None or rows is None else sample_weight[rows])
+                D.total_score(Yb, sample_weight=sample_weight if rows is None else sample_weight[rows])
 
         return replay
 

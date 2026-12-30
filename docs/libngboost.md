@@ -108,8 +108,9 @@ that can start processes can run this: `mpirun`, a Kubernetes job, Slurm, ssh.
   to stop stops all workers at the same iteration) and custom distributions work
   as in one process, if every worker is given the same kind of thing. Custom base
   learners do not.
-- The starting fit is made by worker 0 from all targets, which pass through the
-  workers once. Set `init_params` to skip it.
+- The starting fit is made by worker 0 from all targets, and from the weights of all
+  rows if any worker has weights; they pass through the workers once. Set
+  `init_params` to skip it.
 - A worker that fails ends the session: the other workers and the tracker return
   an error instead of waiting. Workers that never show up make the tracker give
   up after its timeout (ten minutes unless set).
@@ -180,6 +181,13 @@ What to know:
   affected: it calls NumPy's own loops there.
 - On Linux aarch64 build with GCC 14 or later, or Clang: older GCC cannot compile
   SciPy's special functions the way SciPy's wheels are compiled.
+- With weights, the starting fit is the reference's weighted one (its bits for every
+  distribution but the four above; Poisson's weighted start is exact). Without
+  weights it is the unweighted one, which is not the same thing as equal weights. A
+  custom distribution's `fit` gets the rows of positive weight. Laplace with weights
+  and equal targets: see docs/parity.md.
+- A model that is continued (`ngb_model_continue`, `train_more`) keeps its starting
+  parameters, as the reference's `partial_fit` does since its commit 6611bff.
 - float32 targets are converted to double before anything is computed. NumPy keeps
   some steps in float32 (the logarithm of the targets in Gamma's gradient, the square
   in HalfNormal's), so with float32 targets these two differ from the reference in

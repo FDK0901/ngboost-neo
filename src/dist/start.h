@@ -24,4 +24,12 @@ struct StartingFit {
 // describe, or when the search fails.
 StartingFit FitMarginal(const KernelSpec& spec, const Targets& t, intp n, int n_threads, double start_df = 3.0);
 
+// The reference's fit_marginal(Dist, Y, sample_weight): `weight` has one value
+// per row, or is null for a fit without weights (which is not a fit with equal
+// weights: some classes then take another route). The classes whose fit takes
+// sample_weight use the weights in full; for the others the rows of zero weight
+// are left out and the other weights have no effect.
+StartingFit FitMarginal(const KernelSpec& spec, const Targets& t, intp n, const double* weight, int n_threads,
+                        double start_df = 3.0);
+
 }  // namespace ngb

@@ -77,16 +77,22 @@ class Data {
   std::atomic<bool> fp_error_{false};
 };
 
-// ---- scipy.optimize: Nelder-Mead with its default settings -------------------
+// ---- scipy.optimize: Nelder-Mead (_minimize_neldermead) -----------------------
+// With its default settings, as rv_continuous.fit calls it through fmin: xatol
+// and fatol of 1e-4, and N * 200 iterations and calls. minimize(...,
+// options={"xatol", "fatol", "maxiter"}) gives the tolerances and the iterations
+// and does not limit the calls.
 
 struct TooManyCalls {};
 
-Vec NelderMead(const std::function<double(const Vec&)>& f, const Vec& x0) {
+Vec NelderMead(const std::function<double(const Vec&)>& f, const Vec& x0, double xatol = 1e-4, double fatol = 1e-4,
+               int max_iterations = 0) {
   const size_t dim = x0.size();
-  const int limit = static_cast<int>(dim) * 200;
-  int calls = 0;
+  const bool limit_calls = max_iterations == 0;
+  const int limit = limit_calls ? static_cast<int>(dim) * 200 : max_iterations;
+  long long calls = 0;
   auto func = [&](const Vec& x) {
-    if (calls >= limit) throw TooManyCalls();
+    if (limit_calls && calls >= limit) throw TooManyCalls();
     calls++;
     return f(x);
   };
@@ -120,7 +126,7 @@ Vec NelderMead(const std::function<double(const Vec&)>& f, const Vec& x0) {
     return x;
   };
   int iterations = 1;
-  while (calls < limit && iterations < limit) {
+  while ((!limit_calls || calls < limit) && iterations < limit) {
     try {
       double dx = 0.0, df = 0.0;
       for (size_t k = 1; k <= dim; k++) {
@@ -131,7 +137,7 @@ Vec NelderMead(const std::function<double(const Vec&)>& f, const Vec& x0) {
         const double d = std::fabs(fsim[0] - fsim[k]);
         if (d > df || d != d) df = d != d || df != df ? kNaN : d;
       }
-      if (dx <= 1e-4 && df <= 1e-4) break;
+      if (dx <= xatol && df <= fatol) break;
       Vec xbar(dim, 0.0);
       for (size_t j = 0; j < dim; j++) {
         double s = sim[0][j];
@@ -349,10 +355,24 @@ Vec BetaBernoulli(const std::int64_t* label, intp n, int threads) {
   return {Log(a), Log(b)};
 }
 
-Vec Categorical(const std::int64_t* label, intp n, intp k) {
+// (with weights: np.maximum(np.bincount(inverse, weights=w), eps) in place of the
+// counts, so that a class without weight does not give an infinite parameter)
+Vec Categorical(const std::int64_t* label, intp n, intp k, const double* weight = nullptr) {
   std::vector<intp> count(static_cast<size_t>(k), 0);
   for (intp i = 0; i < n; i++) count[static_cast<size_t>(label[i])]++;
   Vec out;
+  if (weight != nullptr) {
+    Vec mass(static_cast<size_t>(k), 0.0);
+    for (intp i = 0; i < n; i++) mass[static_cast<size_t>(label[i])] += weight[i];
+    for (intp j = 0; j < k; j++) {
+      if (count[static_cast<size_t>(j)] == 0) Refuse("every class needs at least one row");
+      mass[static_cast<size_t>(j)] = std::max(mass[static_cast<size_t>(j)], std::numeric_limits<double>::epsilon());
+    }
+    const double total = NpSum(mass.data(), k);
+    const double log_first = Log(mass[0] / total);
+    for (intp j = 1; j < k; j++) out.push_back(Log(mass[static_cast<size_t>(j)] / total) - log_first);
+    return out;
+  }
   const double log_p0 = Log(static_cast<double>(count[0]) / static_cast<double>(n));
   for (intp j = 0; j < k; j++) {
     if (count[static_cast<size_t>(j)] == 0) Refuse("every class needs at least one row");
@@ -440,18 +460,26 @@ Vec NegativeBinomial(Data* d) {
 }
 
 // Mean, and the Cholesky factor of the inverse covariance with a log diagonal.
-Vec Mvn(const double* y, intp n, intp p) {
+// (with weights: the weighted mean and covariance)
+Vec Mvn(const double* y, intp n, intp p, const double* weight = nullptr) {
   const size_t pp = static_cast<size_t>(p);
   Vec mean(pp, 0.0), cov(pp * pp, 0.0);
-  for (intp i = 0; i < n; i++)
-    for (size_t j = 0; j < pp; j++) mean[j] += y[static_cast<size_t>(i) * pp + j];
-  for (double& m : mean) m /= static_cast<double>(n);
-  for (intp i = 0; i < n; i++)
+  double total = 0.0;
+  for (intp i = 0; i < n; i++) {
+    const double w = weight == nullptr ? 1.0 : weight[i];
+    total += w;
+    for (size_t j = 0; j < pp; j++) mean[j] += w * y[static_cast<size_t>(i) * pp + j];
+  }
+  for (double& m : mean) m /= total;
+  for (intp i = 0; i < n; i++) {
+    const double w = weight == nullptr ? 1.0 : weight[i];
     for (size_t r = 0; r < pp; r++)
       for (size_t c = 0; c <= r; c++)
-        cov[r * pp + c] += (y[static_cast<size_t>(i) * pp + r] - mean[r]) * (y[static_cast<size_t>(i) * pp + c] - mean[c]);
+        cov[r * pp + c] +=
+            w * (y[static_cast<size_t>(i) * pp + r] - mean[r]) * (y[static_cast<size_t>(i) * pp + c] - mean[c]);
+  }
   for (size_t r = 0; r < pp; r++)
-    for (size_t c = 0; c <= r; c++) cov[c * pp + r] = cov[r * pp + c] /= static_cast<double>(n);
+    for (size_t c = 0; c <= r; c++) cov[c * pp + r] = cov[r * pp + c] /= total;
   // the inverse, column by column
   Vec inv(pp * pp);
   for (size_t c = 0; c < pp; c++) {
@@ -475,7 +503,165 @@ Vec Mvn(const double* y, intp n, intp p) {
   return out;
 }
 
+// ---- with sample weights ------------------------------------------------------------
+// The fits of the classes whose `fit` takes sample_weight (ngboost/distns/*.py).
+
+// np.average(a, weights=w): np.multiply(a, w).sum() / w.sum()
+struct Weights {
+  const double* w;
+  intp n;
+  double total;
+  Weights(const double* weight, intp rows) : w(weight), n(rows), total(NpSum(weight, rows)) {}
+  double Average(const double* a) const {
+    Vec product(static_cast<size_t>(n));
+    for (intp i = 0; i < n; i++) product[static_cast<size_t>(i)] = a[i] * w[i];
+    return NpSum(product.data(), n) / total;
+  }
+  double Average(const Vec& a) const { return Average(a.data()); }
+};
+
+// laplace._weighted_median: the median of the sample in which row i appears w[i]
+// times. (np.argsort leaves the order of equal targets to its sorting routine;
+// here they keep the order of the rows. That can only matter when half of the
+// weight falls exactly at the end of a group of equal targets whose weights do
+// not add up exactly.)
+double WeightedMedian(const double* y, const Weights& weights) {
+  std::vector<intp> order;
+  for (intp i = 0; i < weights.n; i++)
+    if (weights.w[i] > 0) order.push_back(i);
+  std::stable_sort(order.begin(), order.end(), [y](intp a, intp b) { return y[a] < y[b]; });
+  Vec cum(order.size());
+  double running = 0.0;
+  for (size_t k = 0; k < order.size(); k++) cum[k] = running = running + weights.w[order[k]];  // np.cumsum
+  const double half = cum.back() / 2;
+  const size_t i = static_cast<size_t>(std::lower_bound(cum.begin(), cum.end(), half) - cum.begin());  // np.searchsorted
+  // np.isclose(cum[i], half): |a - b| <= atol + rtol * |b|
+  if (std::fabs(cum[i] - half) <= 1e-8 + 1e-5 * std::fabs(half) && i + 1 < order.size())
+    return (y[order[i]] + y[order[i + 1]]) / 2;
+  return y[order[i]];
+}
+
+// utils.weighted_mle for Weibull: the rows of positive weight; their unweighted
+// fit; and from there, unless all the weights are equal, Nelder-Mead on the
+// weighted mean of -logpdf with minimize's options xatol 1e-10, fatol 1e-14 and
+// 10,000 iterations.
+Vec WeibullWeighted(const double* y, const double* weight, intp n, int threads, bool* fp_error) {
+  Vec ys, ws;
+  for (intp i = 0; i < n; i++)
+    if (weight[i] > 0) {
+      ys.push_back(y[i]);
+      ws.push_back(weight[i]);
+    }
+  const intp m = static_cast<intp>(ys.size());
+  Data d(ys.data(), m, threads);
+  const Vec start = Weibull(&d);
+  *fp_error = d.fp_error();
+  bool equal = true;
+  for (double v : ws) equal = equal && v == ws[0];
+  if (equal) return start;
+  const Weights weights(ws.data(), m);
+  const rows::WeibullLog<HostMath> row;  // its score is -Weibull(params).logpdf(y)
+  Vec logpdf(static_cast<size_t>(m));
+  auto negative_log_likelihood = [&](const Vec& params) {
+    ParallelFor(m, threads, 4096, [&](intp b, intp e) {
+      for (intp i = b; i < e; i++) {
+        rows::RowT target{};
+        target.y = ys[static_cast<size_t>(i)];
+        target.event = 1;
+        logpdf[static_cast<size_t>(i)] = -row.Score(params.data(), target);
+      }
+    });
+    return -weights.Average(logpdf);
+  };
+  return NelderMead(negative_log_likelihood, start, 1e-10, 1e-14, 10000);
+}
+
 }  // namespace
+
+StartingFit FitMarginal(const KernelSpec& spec, const Targets& t, intp n, const double* weight, int n_threads,
+                        double start_df) {
+  if (weight == nullptr) return FitMarginal(spec, t, n, n_threads, start_df);
+  if (n < 1) Refuse("no targets");
+  intp positive = 0;
+  for (intp i = 0; i < n; i++) positive += weight[i] > 0;
+  if (positive == 0) Refuse("the weights must have at least one positive value");
+  const std::string& name = spec.dist;
+  const bool takes_weights = name == "Normal" || name == "NormalFixedVar" || name == "NormalFixedMean" ||
+                             name == "LogNormal" || name == "Exponential" || name == "HalfNormal" ||
+                             name == "Laplace" || name == "Poisson" || name == "Weibull" || name == "MVN" ||
+                             name == "MVNExact" || name == "Categorical";
+  if (!takes_weights) {
+    // Dist.fit(Y[sample_weight > 0])
+    Vec y;
+    std::vector<std::int64_t> label;
+    std::vector<std::uint8_t> event;
+    for (intp i = 0; i < n; i++) {
+      if (!(weight[i] > 0)) continue;
+      if (t.y != nullptr) y.insert(y.end(), t.y + i * t.y_dim, t.y + (i + 1) * t.y_dim);
+      if (t.label != nullptr) label.push_back(t.label[i]);
+      if (t.event != nullptr) event.push_back(t.event[i]);
+    }
+    Targets kept = t;
+    kept.y = t.y != nullptr ? y.data() : nullptr;
+    kept.label = t.label != nullptr ? label.data() : nullptr;
+    kept.event = t.event != nullptr ? event.data() : nullptr;
+    return FitMarginal(spec, kept, positive, n_threads, start_df);
+  }
+
+  StartingFit fit;
+  Vec& out = fit.params;
+  if (name == "Categorical") {
+    if (t.label == nullptr) Refuse("this distribution needs class labels");
+    out = Categorical(t.label, n, spec.size, weight);
+    return fit;
+  }
+  if (t.y == nullptr) Refuse("this distribution needs numeric targets");
+  for (intp i = 0; i < n * t.y_dim; i++)
+    if (!std::isfinite(t.y[i])) Refuse("The data contains non-finite values.");
+  if (name == "MVN" || name == "MVNExact") {
+    fit.exact = false;
+    out = Mvn(t.y, n, t.y_dim, weight);
+    return fit;
+  }
+  const Weights weights(weight, n);
+  Data d(t.y, n, n_threads);
+  // np.sqrt(np.average((Y - m) ** 2, weights=w))
+  auto spread = [&](Data* data, double m) {
+    return std::sqrt(weights.Average(data->Map([m](double v) { return (v - m) * (v - m); })));
+  };
+  if (name == "Normal") {
+    const double m = weights.Average(t.y);
+    out = {m, Log(spread(&d, m))};
+  } else if (name == "NormalFixedVar") {
+    out = {weights.Average(t.y)};
+  } else if (name == "NormalFixedMean") {
+    out = {Log(std::sqrt(weights.Average(d.Map([](double v) { return v * v; }))))};
+  } else if (name == "LogNormal") {
+    if (d.Min() <= 0) Refuse("the log-normal distribution needs targets > 0");
+    const Vec logs = d.Map([](double v) { return Log(v); });
+    Data l(logs.data(), n, n_threads);
+    const double m = weights.Average(logs);
+    out = {m, Log(spread(&l, m))};
+  } else if (name == "Exponential") {
+    out = {Log(weights.Average(t.y))};
+  } else if (name == "HalfNormal") {
+    if (d.Min() < 0) Refuse("the half-normal distribution needs targets >= 0");
+    out = {Log(std::sqrt(weights.Average(d.Map([](double v) { return v * v; }))))};
+  } else if (name == "Laplace") {
+    const double m = WeightedMedian(t.y, weights);
+    out = {m, Log(weights.Average(d.Map([m](double v) { return std::fabs(v - m); })))};
+  } else if (name == "Poisson") {
+    for (intp i = 0; i < n; i++)
+      if (!(t.y[i] >= 0 && std::floor(t.y[i]) == t.y[i])) Refuse("Poisson needs counts: integers that are >= 0.");
+    out = {Log(weights.Average(t.y))};  // (with weights the reference takes the mean too)
+  } else {  // Weibull
+    bool fp_error = false;
+    out = WeibullWeighted(t.y, weight, n, n_threads, &fp_error);
+    fit.fp_error = fp_error;
+  }
+  fit.fp_error = fit.fp_error || d.fp_error();
+  return fit;
+}
 
 StartingFit FitMarginal(const KernelSpec& spec, const Targets& t, intp n, int n_threads, double start_df) {
   if (n < 1) Refuse("no targets");

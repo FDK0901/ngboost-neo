@@ -253,7 +253,11 @@ def marginal_fit(est, Y, threads):
         )
     except ValueError:
         return None  # the class raises the reference's error
-    return params if exact else None
+    if not exact:
+        return None
+    if tag[0] == "TFixedDfFixedVar":
+        return np.float64(params[0])  # this class's fit returns the location alone, not an array
+    return params
 
 
 def native_targets(est, spec, Y, training=True):
@@ -721,6 +725,15 @@ def native_tree_from_sklearn(model):
 # ---------------------------------------------------------------------------
 
 
+def _as_index(col_idx):
+    """The core's column numbers as NumPy's own integer type, the one np.arange
+    gives the reference: the same values, and the same text in an error that
+    quotes them."""
+    if col_idx.dtype != np.intp or col_idx.dtype.char != np.dtype(np.intp).char:
+        return col_idx.view(np.intp) if col_idx.dtype.itemsize == np.dtype(np.intp).itemsize else col_idx.astype(np.intp)
+    return col_idx
+
+
 class Bridge:
     """Python base learners and datasets, as the core sees them."""
 
@@ -729,10 +742,14 @@ class Bridge:
         self.objs = [] if objs is None else objs
         self.data = {}
         self.n_jobs = None
+        # pred_param checked X once: all the columns of X, for trees that then skip
+        # their own checks (the reference's check_input=False)
+        self.unchecked = None
         self._batch_key = None
         self._batch = None
 
     def _select(self, token, rows, col_idx, building=False):
+        col_idx = _as_index(col_idx)
         key = (token, None if rows is None else rows.tobytes(), col_idx.tobytes())
         if key == self._batch_key:
             return self._batch
@@ -786,8 +803,14 @@ class Bridge:
         return self.n_jobs not in (None, 1)
 
     def predict(self, handle, token, rows, col_idx):
-        Xs = self._select(token, rows, col_idx)
-        return np.ascontiguousarray(self.objs[handle].predict(Xs), dtype=np.float64)
+        if self.unchecked is not None and token == PREDICT and rows is None:
+            # a round that reads every column uses X without a copy
+            X = self.data[token]
+            Xs = X if np.array_equal(col_idx, self.unchecked) else X[:, _as_index(col_idx)]
+            out = self.objs[handle].predict(Xs, check_input=False)
+        else:
+            out = self.objs[handle].predict(self._select(token, rows, col_idx))
+        return np.ascontiguousarray(out, dtype=np.float64)
 
 
 class ManifoldBridge:

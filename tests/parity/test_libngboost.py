@@ -774,3 +774,145 @@ def test_custom_learner(as_sparse):
     assert len(alive) == 16
     L.ngb_model_free(m)
     assert len(alive) == 6
+
+
+# ---- the starting fit with weights, and continued models (the reference after 0.7.1) ----
+
+
+def start_of(model):
+    out = np.empty(L.ngb_model_n_params(model))
+    ok(L.ngb_model_init_params(model, ptr(out)))
+    return out
+
+
+def weights_of(kind, n):
+    rng = np.random.RandomState(5)
+    return {"random": lambda: rng.rand(n) + 0.05, "counts": lambda: rng.randint(0, 4, n).astype(float),
+            "zeros": lambda: np.r_[rng.rand(n - n // 4) + 0.5, np.zeros(n // 4)], "equal": lambda: np.full(n, 2.5)}[kind]()
+
+
+@same_math
+@pytest.mark.parametrize("kind", ["random", "counts", "zeros", "equal"])
+@pytest.mark.parametrize("name", NAMES)
+def test_weighted_start(name, kind):
+    """The starting parameters with sample weights are the reference's: its bits,
+    but for the four distributions that reach their optimum by another route. (For
+    Poisson the reference takes the weighted mean once there are weights, and so
+    does the library, exactly.)"""
+    X, y = problem(name, 300)
+    w = weights_of(kind, len(y))
+    Est = ngboost.NGBClassifier if name in CLASSES else ngboost.NGBRegressor
+    np.random.seed(9)
+    ref = Est(Dist=reference(name), n_estimators=1, verbose=False, random_state=4).fit(X, y, sample_weight=w)
+    want = np.asarray(ref.init_params, dtype=float).ravel()
+    m = train(options(distribution=name, n_estimators=1, random_state=4, sampling_seed=9), dataset(X, y, weight=w))
+    got = start_of(m)
+    if name in ("Beta", "NegativeBinomial", "MultivariateNormal"):
+        # another search than the reference's, on the rows of positive weight (the
+        # two searches stop within about 1e-4 of each other, as without weights)
+        np.testing.assert_allclose(got, want, rtol=1e-3, atol=1e-6)
+    else:
+        assert got.tobytes() == want.tobytes()
+        if name not in OTHER_START:
+            assert predict(m, X).tobytes() == np.ascontiguousarray(ref.pred_param(X)).tobytes()
+
+
+@same_math
+def test_weighted_start_details():
+    X, y = problem("Normal", 200)
+    # survival: the weights reach the fit to the times
+    w = weights_of("zeros", 200)
+    t, event = np.exp(y), np.random.RandomState(2).rand(200) < 0.7
+    for name in ("LogNormal", "Exponential"):
+        ref = ngboost.NGBSurvival(Dist=getattr(RD, name), n_estimators=2, verbose=False, random_state=0)
+        ref.fit(X, t, event, sample_weight=w)
+        m = train(options(distribution=name, n_estimators=2), dataset(X, t, event, weight=w))
+        assert start_of(m).tobytes() == np.asarray(ref.init_params, dtype=float).ravel().tobytes()
+        assert predict(m, X).tobytes() == np.ascontiguousarray(ref.pred_param(X)).tobytes()
+    # Laplace: equal targets, with weights whose sums are exact. (Not -0.0 next to
+    # 0.0: which of two equal targets is taken is NumPy's sorting routine's choice.)
+    ties = np.round(y, 0) + 0.0
+    for w in (weights_of("counts", 200), np.full(200, 0.25), np.r_[np.ones(100), np.full(100, 2.0)]):
+        ref = ngboost.NGBRegressor(Dist=RD.Laplace, n_estimators=1, verbose=False, random_state=0).fit(X, ties, sample_weight=w)
+        m = train(options(distribution="Laplace", n_estimators=1), dataset(X, ties, weight=w))
+        assert start_of(m).tobytes() == np.asarray(ref.init_params, dtype=float).ravel().tobytes()
+    # a fit without weights is not a fit with equal weights: Exponential and Laplace
+    # take another route for these (and the library follows either)
+    for name, target in (("Exponential", np.exp(y)), ("Laplace", y), ("Poisson", np.round(np.exp(y)))):
+        m = train(options(distribution=name, n_estimators=1), dataset(X, target))
+        ref = ngboost.NGBRegressor(Dist=getattr(RD, name), n_estimators=1, verbose=False, random_state=0).fit(X, target)
+        if name != "Poisson":
+            assert start_of(m).tobytes() == np.asarray(ref.init_params, dtype=float).ravel().tobytes()
+
+
+def test_weights_without_a_positive_value():
+    X, y = problem("Normal", 60)
+    with pytest.raises(NgbError, match="all weights are 0"):
+        dataset(X, y, weight=np.zeros(60))
+    with pytest.raises(NgbError, match="finite and >= 0"):
+        dataset(X, y, weight=-np.ones(60))
+    # an automatic validation split can leave the training part, or the validation
+    # part, without weight (or with one such row, which gives no spread to start from)
+    few = np.r_[np.zeros(57), 1.0, 1.0, 1.0]
+    outcomes = set()
+    for seed in range(16):
+        try:
+            train(options(n_estimators=2, early_stopping_rounds=2, validation_fraction=0.5, random_state=seed),
+                  dataset(X, y, weight=few))
+            outcomes.add("fitted")
+        except NgbError as e:
+            if "must have at least one positive value" in str(e):
+                outcomes.add("no weight")
+            else:
+                assert "starting parameters are not finite" in str(e)
+    assert outcomes == {"fitted", "no weight"}
+
+
+def test_distributed_weighted_start_equals_one_process():
+    X, y = problem("Gamma", 900)
+    w = weights_of("random", 900)
+    kw = dict(distribution="Gamma", n_estimators=6, learning_rate=0.1, tree_method="hist")
+    for name, target in (("Normal", np.log(y)), ("Laplace", np.log(y)), ("Weibull", y), ("Gamma", y)):
+        kw["distribution"] = name
+        models = train_together([(X[:400], target[:400], None, w[:400]), (X[400:], target[400:], None, w[400:])], **kw)
+        single = train(options(**kw), dataset(X, target, weight=w))
+        assert all(start_of(m).tobytes() == start_of(single).tobytes() for m in models), name
+        assert all(predict(m, X).tobytes() == predict(single, X).tobytes() for m in models), name
+    # only one worker has weights: the others' rows count once
+    models = train_together([(X[:400], y[:400], None, w[:400]), (X[400:], y[400:])], **kw)
+    single = train(options(**kw), dataset(X, y, weight=np.r_[w[:400], np.ones(500)]))
+    assert all(start_of(m).tobytes() == start_of(single).tobytes() for m in models)
+
+
+def test_custom_fit_gets_the_rows_of_positive_weight():
+    X, y = problem("Normal", 120)
+    w = np.r_[np.random.RandomState(0).rand(90) + 0.5, np.zeros(30)]
+    y = y.copy()
+    y[90:] = 1000.0
+    seen = []
+    dist = custom_normal()
+
+    def fit(_, t, n, out):
+        seen.append(n)
+        arr(out, 2)[:] = RD.Normal.fit(arr(t[0].y, n))
+        return 0
+
+    counting = FIT(fit)  # (kept: the structure holds the address only)
+    dist.fit = counting
+    m = train(options(n_estimators=2), dataset(X, y, weight=w), dist=dist)
+    assert seen == [90]
+    assert start_of(m).tobytes() == np.asarray(RD.Normal.fit(y[:90]), dtype=float).tobytes()
+
+
+@same_math
+def test_a_continued_model_keeps_its_start():
+    """The reference's partial_fit since its commit 6611bff."""
+    X, y = problem("Normal", 300)
+    ref = ngboost.NGBRegressor(n_estimators=5, verbose=False, random_state=4).fit(X, y)
+    m = train(options(n_estimators=5, random_state=4), dataset(X, y))
+    start = start_of(m)
+    ref.set_params(n_estimators=4).partial_fit(X, y + 100)
+    ok(L.ngb_model_continue(m, I64(4), dataset(X, y + 100), None, None))
+    assert L.ngb_model_n_iterations(m) == 9
+    assert start_of(m).tobytes() == start.tobytes() == np.asarray(ref.init_params, dtype=float).ravel().tobytes()
+    assert predict(m, X).tobytes() == np.ascontiguousarray(ref.pred_param(X)).tobytes()

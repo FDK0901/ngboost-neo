@@ -210,6 +210,36 @@ libngboost:
 reference, with the warnings each raises; `tests/python` is the reference's
 0.7.1 test suite.
 
+### After the release: commit `ad1293c`
+
+The reference followed now is commit `ad1293c` of its master branch: 0.7.1 and
+six commits that are not released yet (the version still says 0.7.1). Three of
+them change behaviour:
+
+| Reference change | Here |
+|---|---|
+| The starting fit uses `sample_weight` (`fit_marginal`). `Normal`, `NormalFixedVar`, `NormalFixedMean`, `LogNormal`, `Exponential`, `HalfNormal`, `Laplace`, `Poisson`, `Weibull`, `MultivariateNormal`, `Bernoulli` and `k_categorical` use the weights in full; any other `fit` gets the rows of positive weight. Weights without a positive entry are an error. | The classes, as in the reference. The natively fitted starts (the T family, Weibull, LogitNormal) run on the rows of positive weight. libngboost has the weighted fits in `src/dist/start.cc`, in `np.average`'s order of operations, with SciPy's Nelder-Mead for Weibull; its distributed fits and the Dask front end gather the weights with the targets. A fit without weights is not a fit with equal weights (Exponential, Laplace and Poisson take another route then), so weights are never filled in for the starting fit. |
+| `partial_fit` on a fitted model keeps its starting parameters; `fit` starts again. (The reference lists this as a breaking change.) | The same, also in histogram mode; `ngb_model_continue` in libngboost. |
+| `pred_param` checks its input once (float32, finite) when every base learner is a plain `DecisionTreeRegressor` or `ExtraTreeRegressor`, and the trees skip their own checks. The values do not change; which error is raised, and when, does (also with `max_iter=0` and for a model without trees). | The same check before the native prediction, so the same errors. Where a Python tree does predict, it is called with `check_input=False` as in the reference; if someone has replaced `DecisionTreeRegressor.predict`, that is the function called. |
+| `Y_from_censored` accepts lists and refuses times and events of unequal length | The same code. |
+
+The other three do not change the installed package (development tools, the
+SHAP tests in the reference's CI). `tests/parity/test_reference_unreleased.py`
+has the tests (220), with the warnings each case raises;
+`tests/parity/test_libngboost.py` those of the library.
+
+Three older differences turned up on the way and are gone: `init_params` of
+`TFixedDfFixedVar` and `CauchyFixedVar` was an array of one value where the
+reference has a number; a NumPy warning about the training loss was not
+repeated when a fit had weights and used all rows; and an error that quotes
+column numbers printed their type.
+
+One known difference in libngboost only: Laplace's weighted median sorts the
+targets, and which of two *equal* targets comes first is the sorting routine's
+choice (NumPy's in the reference, the order of the rows here). That shows only
+when half of the weight falls exactly at the end of a group of equal targets
+whose weights do not add up exactly, or between `-0.0` and `0.0`.
+
 Not from the reference, and unchanged by this: the histogram mode's exact
 metrics for the four sampled distributions and its NegativeBinomial forms
 (above), which are this port's own.
@@ -253,7 +283,8 @@ Verified platforms: macOS arm64 (Apple M5); Linux x86-64 with AVX2 (two machines
 and with AVX-512 (a Sapphire Rapids cloud machine, and Skylake-X under the
 emulator); Linux aarch64 (a container on the Apple machine; a Neoverse N1 cloud
 machine for the reference's earlier commit, not again for 0.7.1). On each the
-whole of `tests/parity` passes. `tools/cloud_vm.sh`
+whole of `tests/parity` passed for the reference of that time; for commit
+`ad1293c` it was run on macOS arm64 and in the Linux aarch64 container only. `tools/cloud_vm.sh`
 and `tools/linux_selftest.sh` rerun it on cloud machines.
 
 On Linux aarch64 the build needs GCC 14 or later, or Clang. Older GCC reads
