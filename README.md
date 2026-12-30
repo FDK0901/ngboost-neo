@@ -31,12 +31,12 @@ machine does not have falls back to the CPU with a warning.
 
 Verified by `tests/parity` (over 1500 tests) against the reference at commit `ad1293c` of its
 master branch (release 0.7.1 and the six commits after it, which are not released yet),
-with NumPy 2.5.5, SciPy 1.18.1 and scikit-learn 1.10.0, on macOS arm64 and, in
-containers on the Apple machine, on Linux aarch64 and on Linux x86-64 with AVX2
-(emulated). Against the release 0.7.1 itself it was also verified on x86-64 hardware
-(two AVX2 machines, and AVX-512 on a Sapphire Rapids cloud machine); the six commits
-since change no formula of a score or gradient, only starting fits, `partial_fit` and
-input checks. What is covered:
+with NumPy 2.5.5, SciPy 1.18.1 and scikit-learn 1.10.0, on macOS arm64, on Linux
+x86-64 (two AVX2 machines: the CUDA one and the ROCm one) and, in a container on the
+Apple machine, on Linux aarch64. With AVX-512 (a Sapphire Rapids cloud machine) it was
+verified against the release 0.7.1 itself; the six commits since change no formula of
+a score or gradient, only starting fits, `partial_fit` and input checks. What is
+covered:
 
 - every built-in distribution, for `LogScore` and,
   where the reference has it, `CRPScore`: Normal, NormalFixedVar,

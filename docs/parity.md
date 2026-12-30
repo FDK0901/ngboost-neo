@@ -283,10 +283,12 @@ Verified platforms: macOS arm64 (Apple M5); Linux x86-64 with AVX2 (two machines
 and with AVX-512 (a Sapphire Rapids cloud machine, and Skylake-X under the
 emulator); Linux aarch64 (a container on the Apple machine; a Neoverse N1 cloud
 machine for the reference's earlier commit, not again for 0.7.1). On each the
-whole of `tests/parity` passed for the reference of that time; for commit
-`ad1293c` it was run on macOS arm64 and in two containers on that machine, Linux
-aarch64 and (emulated) Linux x86-64 with AVX2: `tools/linux_container_selftest.sh`. `tools/cloud_vm.sh`
-and `tools/linux_selftest.sh` rerun it on cloud machines.
+whole of `tests/parity` passed for the reference of that time. For commit
+`ad1293c` it was run on macOS arm64, on the two AVX2 machines (with the histogram
+suite on their GPUs: CUDA and ROCm) and in two containers on the Apple machine,
+Linux aarch64 and emulated Linux x86-64 (`tools/linux_container_selftest.sh`); not
+on AVX-512 and not on the Neoverse N1. `tools/cloud_vm.sh` and
+`tools/linux_selftest.sh` rerun it on cloud machines.
 
 On Linux aarch64 the build needs GCC 14 or later, or Clang. Older GCC reads
 `-ffp-contract=on` as `off` and cannot compile SciPy's special functions the way
