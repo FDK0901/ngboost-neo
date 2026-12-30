@@ -268,8 +268,8 @@ metrics for the four sampled distributions and its NegativeBinomial forms
     `line_search`, in both tree methods and in libngboost. Another rule would
     give other models than the reference for every distribution, which is what
     this port promises not to do.
-  - Upstream: ngboost v0.7.1 (2026-12-23), the release this port follows, has
-    this `line_search`, and its release notes up to 0.7.1 do not mention the
+  - Upstream: the reference at the commit this port follows (`ad1293c`,
+    2026-12-29) has this `line_search`, and its release notes do not mention the
     stall. It will be fixed here when upstream fixes it, and not before.
   - What was measured since: how often it happens in the reference, why a
     search fails, what the paper says, three remedies, and what a rule that

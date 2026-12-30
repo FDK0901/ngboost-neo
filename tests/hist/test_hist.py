@@ -379,3 +379,29 @@ def test_closed_form_natural_gradient(dist, size):
     args = (dist, "LogScore", False, size, 0.0, params, targets)
     closed, solved = (np.asarray(_core.kernel_eval(*args, w)) for w in ("natural_closed_form", "natural_grad"))
     np.testing.assert_allclose(closed, solved, rtol=1e-7, atol=1e-9)
+
+
+def test_the_layout_of_the_input_does_not_change_a_prediction(device):
+    """Predictions check their input once and pass on a float32 copy in the layout
+    it came in (the reference since its commit 87863c8): C or Fortran order,
+    float32 or float64, a view with strides, a DataFrame built from columns."""
+    import pandas as pd
+
+    rng = np.random.RandomState(0)
+    X = rng.randn(400, 6)
+    y = X[:, 0] - 0.5 * X[:, 3] + rng.randn(400)
+    model = ngboost_neo.NGBRegressor(n_estimators=8, verbose=False, random_state=0, col_sample=0.7, tree_method="hist",
+                                     device=device).fit(X, y)
+    want = model.pred_param(np.ascontiguousarray(X))
+    layouts = {
+        "fortran": np.asfortranarray(X),
+        "strided": np.repeat(X, 2, axis=0)[::2],
+        "reversed": X[::-1, ::-1][::-1, ::-1],
+        "transposed": np.ascontiguousarray(X.T).T,
+    }
+    for name, A in layouts.items():
+        assert model.pred_param(A).tobytes() == want.tobytes(), name
+    as32 = model.pred_param(np.ascontiguousarray(X.astype(np.float32)))
+    assert model.pred_param(np.asfortranarray(X.astype(np.float32))).tobytes() == as32.tobytes()
+    frame = pd.DataFrame({f"c{j}": X[:, j] for j in range(X.shape[1])})
+    assert np.asarray(model.predict(frame)).tobytes() == np.asarray(model.predict(X)).tobytes()

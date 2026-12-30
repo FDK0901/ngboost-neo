@@ -30,11 +30,12 @@ machine does not have falls back to the CPU with a warning.
 ## What "bit for bit" covers
 
 Verified by `tests/parity` (over 1500 tests) against the reference at commit `ad1293c` of its
-master branch: release 0.7.1 and the six commits after it, which are not released yet
-with NumPy 2.5.5, SciPy 1.18.1 and scikit-learn 1.10.0, on macOS arm64, on
-Linux x86-64 (two AVX2 machines, and AVX-512 on a Sapphire Rapids cloud machine)
-and on Linux aarch64 (a container on the Apple machine; a Neoverse N1 cloud
-machine for the reference's earlier commit):
+master branch (release 0.7.1 and the six commits after it, which are not released yet),
+with NumPy 2.5.5, SciPy 1.18.1 and scikit-learn 1.10.0, on macOS arm64 and on Linux
+aarch64 (a container on the Apple machine). Against the release 0.7.1 itself it was
+also verified on Linux x86-64 (two AVX2 machines, and AVX-512 on a Sapphire Rapids
+cloud machine); the six commits since change no formula of a score or gradient, only
+starting fits, `partial_fit` and input checks. What is covered:
 
 - every built-in distribution, for `LogScore` and,
   where the reference has it, `CRPScore`: Normal, NormalFixedVar,
@@ -191,7 +192,7 @@ of the above in parts at the same time.
   the loss, the step scale (`scalings`) falls to about 4e-6 and the model stops
   improving. No error is raised and the model is valid. The line search is the
   reference's, kept line for line for parity, in both tree methods; upstream
-  ngboost has the same one up to v0.7.1 (2026-12-23). It was found here and not
+  ngboost has the same one up to the commit this port follows (`ad1293c`, 2026-12-29). It was found here and not
   fixed, and it will not be fixed until upstream fixes it. Until then use early
   stopping or fewer iterations. See [docs/parity.md](docs/parity.md), "Known gaps",
   and [docs/line-search-stall.md](docs/line-search-stall.md) for what was measured:

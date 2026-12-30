@@ -240,7 +240,8 @@ BASES = {
     "monotonic": lambda: DecisionTreeRegressor(max_depth=3, monotonic_cst=[1, 0, 0, 0]),
 }
 INPUTS = ["plain", "inf", "beyond_float32", "nan", "dataframe", "sparse", "wide", "narrow", "float32", "integers", "list",
-          "text", "one_dimension"]
+          "text", "one_dimension", "dataframe_with_nan", "dataframe_from_columns", "fortran", "fortran_float32", "strided",
+          "reversed"]
 _MODELS = {}
 
 
@@ -283,6 +284,19 @@ def given(kind, X):
         return X.astype(str).astype(object)
     elif kind == "one_dimension":
         return X[:, 0]
+    elif kind == "dataframe_with_nan":
+        X[::5, 2] = np.nan
+        return pd.DataFrame(X)
+    elif kind == "dataframe_from_columns":  # (its values are stored column by column)
+        return pd.DataFrame({f"c{j}": X[:, j] for j in range(X.shape[1])})
+    elif kind == "fortran":
+        return np.asfortranarray(X)
+    elif kind == "fortran_float32":
+        return np.asfortranarray(X.astype(np.float32))
+    elif kind == "strided":
+        return np.repeat(X, 2, axis=0)[::2]
+    elif kind == "reversed":
+        return X[::-1, ::-1][::-1, ::-1]
     return X
 
 
@@ -290,7 +304,9 @@ def given(kind, X):
 @pytest.mark.parametrize("base", list(BASES))
 def test_predictions_check_their_input_once(base, kind):
     """The values do not change; which error is raised, and when, does: with plain
-    trees the input is checked before any tree, also when no tree is used."""
+    trees the input is checked before any tree, also when no tree is used. The
+    check hands the trees a float32 copy in the layout of the input, which must
+    not matter."""
     (ref, neo), X = fitted(base)
     for max_iter in (None, 0, 2):
         for method in ("pred_param", "predict"):
@@ -301,6 +317,16 @@ def test_predictions_check_their_input_once(base, kind):
             (r, r_warn), (m, m_warn) = both(call)
             assert r == m, (method, max_iter)
             assert r_warn == m_warn, (method, max_iter)
+
+
+@pytest.mark.parametrize("base", list(BASES))
+def test_the_layout_of_the_input_does_not_change_a_prediction(base):
+    (ref, neo), X = fitted(base)
+    for model in (ref, neo):
+        want = model.pred_param(np.ascontiguousarray(X[:20]))
+        for kind in ("fortran", "strided", "reversed"):
+            assert same(model.pred_param(given(kind, X)), want), kind
+        assert same(model.predict(given("dataframe_from_columns", X)), model.predict(X[:20]))
 
 
 def test_a_model_without_trees_checks_its_input_too():

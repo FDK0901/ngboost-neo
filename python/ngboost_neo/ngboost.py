@@ -535,6 +535,9 @@ class NGBoost:
             or any(len(c) and (np.max(c) >= p or np.min(c) < 0) for c in self.col_idxs)
             # someone replaced the trees' predict: it has to be the one that is called
             or DecisionTreeRegressor.predict is not _TREE_PREDICT
+            # neither an array nor a sparse matrix (a DataFrame with NaN, which the check
+            # above left as it was): the reference indexes it as it is, and that fails
+            or not (isinstance(X, np.ndarray) or issparse(X))
         )
         if needs_python:
             # scikit-learn validates and predicts: same values, same errors
